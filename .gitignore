@@ -1,0 +1,13 @@
+# Student or source documents: add public examples explicitly if needed
+*.docx
+*.doc
+*.pdf
+*.rar
+*.zip
+*.7z
+
+# Logs and generated files
+*.log
+_site/
+.DS_Store
+Thumbs.db
