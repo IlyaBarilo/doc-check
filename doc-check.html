@@ -130,13 +130,6 @@
       font-weight: 700;
     }
 
-    .version-label {
-      color: var(--muted);
-      font-size: 15px;
-      font-weight: 400;
-      white-space: nowrap;
-    }
-
     .brand p {
       margin: 2px 0 0;
       color: var(--muted);
@@ -1035,7 +1028,7 @@
         <div class="brand">
           <div class="brand-mark">ВКР</div>
           <div>
-            <h1><span id="appTitle">Самопроверка оформления DOCX</span> <span class="version-label" id="appVersion"></span></h1>
+            <h1><span id="appTitle">Самопроверка оформления DOCX</span></h1>
             <p id="appSubtitle">Локальная проверка по OpenXML: разметка, структура, ссылки и экспорт для ИИ</p>
           </div>
         </div>
@@ -1166,10 +1159,6 @@
   </div>
 
   <script>
-    // Версия приложения. Меняйте эти две строки при выпуске новой версии.
-    const APP_VERSION = "0.30";
-    const APP_VERSION_DATE = "28.05.2026";
-
     const W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
     const R_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
     const PK_REL_NS = "http://schemas.openxmlformats.org/package/2006/relationships";
@@ -1265,14 +1254,12 @@
       copyXmlBtn: document.getElementById("copyXmlBtn")
     };
 
-    applyAppVersion();
+    applyAppHeader();
     setupUi();
 
-    function applyAppVersion() {
-      const versionLabel = `v${APP_VERSION} от ${APP_VERSION_DATE}`;
-      document.title = `Самопроверка ВКР DOCX ${versionLabel}`;
+    function applyAppHeader() {
+      document.title = "Самопроверка ВКР DOCX";
       document.getElementById("appTitle").textContent = "Самопроверка оформления DOCX";
-      document.getElementById("appVersion").textContent = versionLabel;
       document.getElementById("appSubtitle").textContent = "Локальная проверка по OpenXML: разметка, структура, ссылки и экспорт для ИИ";
     }
 
