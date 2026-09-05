@@ -9,5 +9,6 @@
 # Logs and generated files
 *.log
 _site/
+node_modules/
 .DS_Store
 Thumbs.db

@@ -25,6 +25,17 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v6
 
+      - name: Setup Node for regression tests
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+
+      - name: Test DOCX checker
+        run: |
+          npm ci
+          npm test
+
       - name: Prepare static site
         run: |
           mkdir -p _site

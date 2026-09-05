@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Самопроверка ВКР DOCX</title>
+  <title>Самопроверка оформления DOCX</title>
   <style>
     :root {
       color-scheme: light;
@@ -79,6 +79,7 @@
     .app-shell {
       min-height: 100vh;
       display: grid;
+      grid-template-columns: minmax(0, 1fr);
       grid-template-rows: auto 1fr;
     }
 
@@ -105,6 +106,11 @@
       display: flex;
       align-items: center;
       gap: 12px;
+      min-width: 0;
+      max-width: 100%;
+    }
+
+    .brand > div:last-child {
       min-width: 0;
     }
 
@@ -1040,7 +1046,8 @@
           </div>
           <div class="top-actions-row">
             <button id="exportReportBtn" disabled>Скачать отчёт JSON</button>
-            <button id="exportXmlBtn" class="primary" disabled>Скачать XML для ИИ</button>
+            <button id="exportMarkdownBtn" class="primary" disabled title="Текст документа без результатов локальной проверки; изображения обозначены маркерами">MD: только документ</button>
+            <button id="exportFormattingMarkdownBtn" disabled title="Текст документа и извлечённые из DOCX параметры оформления, без замечаний и оценок">MD: с данными оформления</button>
           </div>
         </div>
       </div>
@@ -1084,7 +1091,7 @@
             <button class="tab" data-tab="issues" aria-selected="true">Замечания</button>
             <button class="tab" data-tab="document" aria-selected="false">Документ</button>
             <button class="tab" data-tab="structure" aria-selected="false">Структура</button>
-            <button class="tab" data-tab="xml" aria-selected="false">XML для ИИ</button>
+            <button class="tab" data-tab="markdown" aria-selected="false">Markdown для ИИ</button>
             <button class="tab" data-tab="raw" aria-selected="false">XML DOCX</button>
           </div>
 
@@ -1138,12 +1145,16 @@
             </div>
           </section>
 
-          <section id="tab-xml" class="tab-panel hidden">
+          <section id="tab-markdown" class="tab-panel hidden">
             <div class="toolbar">
-              <p class="status-line" style="margin: 0;">Нормализованный XML: текст, структура, форматирование и найденные замечания.</p>
-              <button id="copyXmlBtn">Копировать XML</button>
+              <p class="status-line" style="margin: 0;">Текст, явная нумерация, таблицы и отметки изображений без их содержимого.</p>
+              <select id="markdownVariantSelect" aria-label="Вариант Markdown для просмотра и копирования">
+                <option value="document">Только документ</option>
+                <option value="formatting">С данными оформления</option>
+              </select>
+              <button id="copyMarkdownBtn">Копировать Markdown</button>
             </div>
-            <textarea class="xml-area" id="aiXml" readonly spellcheck="false"></textarea>
+            <textarea class="xml-area" id="aiMarkdown" readonly spellcheck="false"></textarea>
           </section>
 
           <section id="tab-raw" class="tab-panel hidden">
@@ -1165,6 +1176,8 @@
     const CT_NS = "http://schemas.openxmlformats.org/package/2006/content-types";
     const MM_PER_TWIP = 25.4 / 1440;
     const TABLE_WIDTH_TOLERANCE_MM = 2;
+    const MIN_SOURCE_COUNT = 5;
+    const ZIP_LIMITS = { fileBytes: 128 * 1024 * 1024, totalBytes: 512 * 1024 * 1024, entryBytes: 128 * 1024 * 1024, xmlBytes: 32 * 1024 * 1024, entries: 10000 };
     const IMAGE_OPTIMIZATION_PRESETS = {
       normal: {
         suffix: "_optimized",
@@ -1215,6 +1228,7 @@
     ]);
 
     const state = {
+      loadToken: 0,
       file: null,
       parsed: null,
       report: null,
@@ -1243,22 +1257,24 @@
       documentInspector: document.getElementById("documentInspector"),
       structureRows: document.getElementById("structureRows"),
       documentFacts: document.getElementById("documentFacts"),
-      aiXml: document.getElementById("aiXml"),
+      aiMarkdown: document.getElementById("aiMarkdown"),
+      markdownVariantSelect: document.getElementById("markdownVariantSelect"),
       rawXmlSelect: document.getElementById("rawXmlSelect"),
       rawXml: document.getElementById("rawXml"),
-      exportXmlBtn: document.getElementById("exportXmlBtn"),
+      exportMarkdownBtn: document.getElementById("exportMarkdownBtn"),
+      exportFormattingMarkdownBtn: document.getElementById("exportFormattingMarkdownBtn"),
       exportReportBtn: document.getElementById("exportReportBtn"),
       exportOptimizedDocxBtn: document.getElementById("exportOptimizedDocxBtn"),
       exportStrongOptimizedDocxBtn: document.getElementById("exportStrongOptimizedDocxBtn"),
       exportPlaceholderDocxBtn: document.getElementById("exportPlaceholderDocxBtn"),
-      copyXmlBtn: document.getElementById("copyXmlBtn")
+      copyMarkdownBtn: document.getElementById("copyMarkdownBtn")
     };
 
     applyAppHeader();
     setupUi();
 
     function applyAppHeader() {
-      document.title = "Самопроверка ВКР DOCX";
+      document.title = "Самопроверка оформления DOCX";
       document.getElementById("appTitle").textContent = "Самопроверка оформления DOCX";
       document.getElementById("appSubtitle").textContent = "Локальная проверка по OpenXML: разметка, структура, ссылки и экспорт для ИИ";
     }
@@ -1266,6 +1282,7 @@
     function setupUi() {
       els.fileInput.addEventListener("change", event => {
         const file = event.target.files && event.target.files[0];
+        event.target.value = "";
         if (file) handleFile(file);
       });
 
@@ -1329,10 +1346,17 @@
         }
       });
 
-      els.exportXmlBtn.addEventListener("click", () => {
+      els.exportMarkdownBtn.addEventListener("click", () => {
         if (!state.report) return;
-        downloadText(safeBaseName(state.file.name) + "_ai.xml", state.report.aiXml, "application/xml;charset=utf-8");
+        downloadText(safeBaseName(state.file.name) + "_ai.md", state.report.aiMarkdown, "text/markdown;charset=utf-8");
       });
+
+      els.exportFormattingMarkdownBtn.addEventListener("click", () => {
+        if (!state.report) return;
+        downloadText(safeBaseName(state.file.name) + "_ai_formatting.md", state.report.aiFormattingMarkdown, "text/markdown;charset=utf-8");
+      });
+
+      els.markdownVariantSelect.addEventListener("change", renderMarkdown);
 
       els.exportReportBtn.addEventListener("click", () => {
         if (!state.report) return;
@@ -1344,11 +1368,11 @@
       els.exportStrongOptimizedDocxBtn.addEventListener("click", () => exportOptimizedDocx("strong"));
       els.exportPlaceholderDocxBtn.addEventListener("click", exportPlaceholderDocx);
 
-      els.copyXmlBtn.addEventListener("click", async () => {
+      els.copyMarkdownBtn.addEventListener("click", async () => {
         if (!state.report) return;
-        await navigator.clipboard.writeText(state.report.aiXml);
-        els.copyXmlBtn.textContent = "Скопировано";
-        setTimeout(() => els.copyXmlBtn.textContent = "Копировать XML", 1400);
+        await navigator.clipboard.writeText(els.aiMarkdown.value);
+        els.copyMarkdownBtn.textContent = "Скопировано";
+        setTimeout(() => els.copyMarkdownBtn.textContent = "Копировать Markdown", 1400);
       });
 
       els.rawXmlSelect.addEventListener("change", () => {
@@ -1357,6 +1381,7 @@
     }
 
     async function handleFile(file) {
+      const token = ++state.loadToken;
       releaseParsedResources(state.parsed);
       state.file = file;
       state.parsed = null;
@@ -1374,19 +1399,27 @@
           throw new Error("В этом браузере нет DecompressionStream. Откройте файл в актуальном Chrome, Edge или Chromium.");
         }
 
+        if (file.size > ZIP_LIMITS.fileBytes) throw new Error(`Файл слишком большой. Максимальный размер: ${formatBytes(ZIP_LIMITS.fileBytes)}.`);
         const arrayBuffer = await file.arrayBuffer();
+        if (token !== state.loadToken) return;
         const zip = await readZip(arrayBuffer);
+        if (token !== state.loadToken) return;
         const parsed = await parseDocx(zip);
         parsedForCleanup = parsed;
+        if (token !== state.loadToken) {
+          releaseParsedResources(parsedForCleanup);
+          return;
+        }
         const report = analyzeDocument(parsed, file);
-        report.aiXml = buildAiXml(parsed, report);
+        report.aiMarkdown = buildAiMarkdown(parsed, report);
+        report.aiFormattingMarkdown = buildAiMarkdown(parsed, report, { includeFormattingData: true });
         state.parsed = parsed;
         parsedForCleanup = null;
         state.report = report;
         renderReport();
       } catch (error) {
         releaseParsedResources(parsedForCleanup);
-        showError(file, error);
+        if (token === state.loadToken) showError(file, error);
       }
     }
 
@@ -1397,6 +1430,9 @@
     }
 
     function showLoading(file) {
+      els.exportOptimizedDocxBtn.textContent = "Сжать DOCX";
+      els.exportStrongOptimizedDocxBtn.textContent = "Сжать сильно DOCX";
+      els.exportPlaceholderDocxBtn.textContent = "DOCX с одной заглушкой";
       els.fileMeta.innerHTML = `
         <div><strong>${escapeHtml(file.name)}</strong></div>
         <div>${formatBytes(file.size)}</div>
@@ -1405,7 +1441,8 @@
       els.emptyState.classList.remove("hidden");
       els.emptyState.innerHTML = `<div><h2 style="margin: 0 0 8px; font-size: 18px;"><span class="loader"></span>Идёт проверка</h2><p style="margin: 0;">Большие ВКР с изображениями могут обрабатываться несколько секунд.</p></div>`;
       els.results.classList.add("hidden");
-      els.exportXmlBtn.disabled = true;
+      els.exportMarkdownBtn.disabled = true;
+      els.exportFormattingMarkdownBtn.disabled = true;
       els.exportReportBtn.disabled = true;
       els.exportOptimizedDocxBtn.disabled = true;
       els.exportStrongOptimizedDocxBtn.disabled = true;
@@ -1421,7 +1458,8 @@
       els.emptyState.classList.remove("hidden");
       els.emptyState.innerHTML = `<div><h2 style="margin: 0 0 8px; font-size: 18px;">Не удалось проверить файл</h2><p style="margin: 0;">${escapeHtml(error.message)}</p></div>`;
       els.results.classList.add("hidden");
-      els.exportXmlBtn.disabled = true;
+      els.exportMarkdownBtn.disabled = true;
+      els.exportFormattingMarkdownBtn.disabled = true;
       els.exportReportBtn.disabled = true;
       els.exportOptimizedDocxBtn.disabled = true;
       els.exportStrongOptimizedDocxBtn.disabled = true;
@@ -1429,20 +1467,33 @@
     }
 
     async function readZip(buffer) {
+      if (buffer.byteLength > ZIP_LIMITS.fileBytes) throw new Error("Размер ZIP превышает допустимый предел.");
       const bytes = new Uint8Array(buffer);
       const view = new DataView(buffer);
       const eocdOffset = findEndOfCentralDirectory(bytes);
       if (eocdOffset < 0) throw new Error("Не найдена центральная директория ZIP. Файл повреждён или это не DOCX.");
 
       const entriesCount = view.getUint16(eocdOffset + 10, true);
+      const centralSize = view.getUint32(eocdOffset + 12, true);
       const centralOffset = view.getUint32(eocdOffset + 16, true);
+      if (view.getUint16(eocdOffset + 4, true) || view.getUint16(eocdOffset + 6, true)
+        || view.getUint16(eocdOffset + 8, true) !== entriesCount
+        || entriesCount === 0xffff || centralOffset === 0xffffffff || centralSize === 0xffffffff) {
+        throw new Error("Многотомный ZIP и ZIP64 не поддерживаются.");
+      }
+      if (entriesCount > ZIP_LIMITS.entries) throw new Error("В ZIP слишком много файлов.");
+      const centralEnd = centralOffset + centralSize;
+      if (centralEnd > eocdOffset) throw new Error("Центральная директория ZIP выходит за границы файла.");
       let ptr = centralOffset;
+      let totalSize = 0;
       const entries = new Map();
 
       for (let i = 0; i < entriesCount; i++) {
-        if (view.getUint32(ptr, true) !== 0x02014b50) {
+        if (ptr + 46 > centralEnd || view.getUint32(ptr, true) !== 0x02014b50) {
           throw new Error("Ошибка чтения ZIP: неверная запись центральной директории.");
         }
+        const flags = view.getUint16(ptr + 8, true);
+        const checksum = view.getUint32(ptr + 16, true);
         const compression = view.getUint16(ptr + 10, true);
         const compressedSize = view.getUint32(ptr + 20, true);
         const uncompressedSize = view.getUint32(ptr + 24, true);
@@ -1450,18 +1501,31 @@
         const extraLength = view.getUint16(ptr + 30, true);
         const commentLength = view.getUint16(ptr + 32, true);
         const localHeaderOffset = view.getUint32(ptr + 42, true);
+        if (flags & 1) throw new Error("Зашифрованные ZIP-файлы не поддерживаются.");
+        if (compression !== 0 && compression !== 8) throw new Error("Неподдерживаемый метод сжатия ZIP.");
+        if (ptr + 46 + fileNameLength + extraLength + commentLength > centralEnd
+          || localHeaderOffset + 30 > centralOffset || view.getUint16(ptr + 34, true)) {
+          throw new Error("Повреждены границы записи ZIP.");
+        }
         const nameBytes = bytes.slice(ptr + 46, ptr + 46 + fileNameLength);
         const name = decodeUtf8(nameBytes);
+        const limit = /(?:\.xml|\.rels)$/i.test(name) ? ZIP_LIMITS.xmlBytes : ZIP_LIMITS.entryBytes;
+        totalSize += uncompressedSize;
+        if (uncompressedSize > limit || totalSize > ZIP_LIMITS.totalBytes) throw new Error("Распакованный DOCX превышает допустимый объём.");
+        if (!name || entries.has(name)) throw new Error("В ZIP найдены пустые или повторяющиеся имена файлов.");
         entries.set(name, {
           name,
           compression,
           compressedSize,
           uncompressedSize,
           localHeaderOffset,
+          checksum,
+          flags,
           data: null
         });
         ptr += 46 + fileNameLength + extraLength + commentLength;
       }
+      if (ptr !== centralEnd) throw new Error("Размер центральной директории ZIP не совпадает с её содержимым.");
 
       return {
         entries,
@@ -1482,14 +1546,25 @@
           const fileNameLength = view.getUint16(localPtr + 26, true);
           const extraLength = view.getUint16(localPtr + 28, true);
           const dataStart = localPtr + 30 + fileNameLength + extraLength;
-          const compressed = bytes.slice(dataStart, dataStart + entry.compressedSize);
+          if (dataStart + entry.compressedSize > centralOffset
+            || view.getUint16(localPtr + 8, true) !== entry.compression
+            || view.getUint16(localPtr + 6, true) !== entry.flags
+            || decodeUtf8(bytes.subarray(localPtr + 30, localPtr + 30 + fileNameLength)) !== name) {
+            throw new Error(`Повреждена запись ZIP: ${name}.`);
+          }
+          const compressed = bytes.subarray(dataStart, dataStart + entry.compressedSize);
+          let data;
           if (entry.compression === 0) {
-            entry.data = compressed;
+            data = compressed;
           } else if (entry.compression === 8) {
-            entry.data = await inflateRaw(compressed);
+            data = await inflateRaw(compressed, entry.uncompressedSize);
           } else {
             throw new Error(`Файл ${name} использует неподдерживаемый метод ZIP-сжатия ${entry.compression}.`);
           }
+          if (data.length !== entry.uncompressedSize || crc32(data) !== entry.checksum) {
+            throw new Error(`Файл ${name} повреждён: размер или контрольная сумма ZIP не совпадают.`);
+          }
+          entry.data = data;
           return entry.data;
         },
         async text(name) {
@@ -1502,17 +1577,38 @@
     function findEndOfCentralDirectory(bytes) {
       const min = Math.max(0, bytes.length - 0xffff - 22);
       for (let i = bytes.length - 22; i >= min; i--) {
-        if (bytes[i] === 0x50 && bytes[i + 1] === 0x4b && bytes[i + 2] === 0x05 && bytes[i + 3] === 0x06) {
+        if (bytes[i] === 0x50 && bytes[i + 1] === 0x4b && bytes[i + 2] === 0x05 && bytes[i + 3] === 0x06
+          && i + 22 + bytes[i + 20] + bytes[i + 21] * 256 === bytes.length) {
           return i;
         }
       }
       return -1;
     }
 
-    async function inflateRaw(bytes) {
+    async function inflateRaw(bytes, maxBytes = ZIP_LIMITS.entryBytes) {
       const blob = new Blob([bytes]);
       const stream = blob.stream().pipeThrough(new DecompressionStream("deflate-raw"));
-      return new Uint8Array(await new Response(stream).arrayBuffer());
+      const reader = stream.getReader();
+      const chunks = [];
+      let length = 0;
+      try {
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          length += value.byteLength;
+          if (length > maxBytes) {
+            await reader.cancel();
+            throw new Error("Распаковка превышает заявленный или допустимый размер файла.");
+          }
+          chunks.push(value);
+        }
+      } finally {
+        reader.releaseLock();
+      }
+      const result = new Uint8Array(length);
+      let offset = 0;
+      for (const chunk of chunks) { result.set(chunk, offset); offset += chunk.byteLength; }
+      return result;
     }
 
     function decodeUtf8(bytes) {
@@ -1548,21 +1644,23 @@
       const styleInfo = parseStyles(xml.styles);
       const rels = parseRels(xml.rels);
       const numbering = parseNumbering(xml.numbering);
-      const paragraphs = parseParagraphs(xml.document, styleInfo, numbering, rels);
+      const formattingReader = createFormattingReader({ xml });
+      const paragraphs = parseParagraphs(xml.document, styleInfo, numbering, rels, formattingReader);
       assignSections(paragraphs);
 
-      const sections = await parseSections(xml.document, rels, zip);
+      const sections = await parseSections(xml.document, rels, zip, paragraphs);
       const media = zip.list().filter(name => name.startsWith("word/media/"));
-      const imageObjectUrls = await attachParagraphImageSources(paragraphs, zip);
       const tables = parseTables(xml.document, paragraphs);
       const bodyText = paragraphs.map(p => p.text).filter(Boolean).join("\n");
       const headings = paragraphs.filter(p => p.role === "heading" || p.role === "section");
+      const imageObjectUrls = await attachParagraphImageSources(paragraphs, zip);
 
       return {
         zip,
         xmlText,
         xml,
         styles: styleInfo,
+        formattingReader,
         rels,
         numbering,
         paragraphs,
@@ -1618,12 +1716,26 @@
     function parseNumbering(numberingDoc) {
       const numToAbstract = new Map();
       const abstracts = new Map();
-      if (!numberingDoc) return { numToAbstract, abstracts };
+      const overrides = new Map();
+      if (!numberingDoc) return { numToAbstract, abstracts, overrides };
 
       Array.from(numberingDoc.getElementsByTagNameNS(W_NS, "num")).forEach(num => {
         const id = attr(num, "numId");
         const abs = firstChild(num, "abstractNumId");
         if (id && abs) numToAbstract.set(id, valueOf(abs));
+        if (!id) return;
+        const levelOverrides = new Map();
+        Array.from(num.childNodes || []).forEach(child => {
+          if (child.namespaceURI !== W_NS || child.localName !== "lvlOverride") return;
+          const ilvl = attr(child, "ilvl") || "0";
+          const startOverride = valueOf(firstChild(child, "startOverride"));
+          const levelNode = firstChild(child, "lvl");
+          levelOverrides.set(ilvl, {
+            ...(levelNode ? readNumberingLevel(levelNode) : {}),
+            ...(startOverride ? { start: startOverride } : {})
+          });
+        });
+        if (levelOverrides.size) overrides.set(id, levelOverrides);
       });
 
       Array.from(numberingDoc.getElementsByTagNameNS(W_NS, "abstractNum")).forEach(abs => {
@@ -1631,19 +1743,25 @@
         const levels = new Map();
         Array.from(abs.getElementsByTagNameNS(W_NS, "lvl")).forEach(lvl => {
           const ilvl = attr(lvl, "ilvl");
-          levels.set(ilvl, {
-            format: valueOf(firstChild(lvl, "numFmt")),
-            text: valueOf(firstChild(lvl, "lvlText")),
-            start: valueOf(firstChild(lvl, "start"))
-          });
+          levels.set(ilvl, readNumberingLevel(lvl));
         });
         abstracts.set(id, levels);
       });
 
-      return { numToAbstract, abstracts };
+      return { numToAbstract, abstracts, overrides };
     }
 
-    function parseParagraphs(documentXml, styles, numbering, rels) {
+    function readNumberingLevel(levelNode) {
+      return {
+        format: valueOf(firstChild(levelNode, "numFmt")),
+        text: valueOf(firstChild(levelNode, "lvlText")),
+        start: valueOf(firstChild(levelNode, "start")),
+        suffix: valueOf(firstChild(levelNode, "suff")),
+        restart: valueOf(firstChild(levelNode, "lvlRestart"))
+      };
+    }
+
+    function parseParagraphs(documentXml, styles, numbering, rels, formattingReader) {
       const paragraphNodes = Array.from(documentXml.getElementsByTagNameNS(W_NS, "p"));
       const paragraphs = [];
       let tableDepth = 0;
@@ -1651,22 +1769,21 @@
       paragraphNodes.forEach((p, index) => {
         tableDepth = hasAncestor(p, "tbl") ? 1 : 0;
         const pPr = firstChild(p, "pPr");
-        const styleId = pPr ? valueOf(firstChild(pPr, "pStyle")) : "";
+        const formatting = formattingReader.read(p);
+        const styleId = formatting.styleId;
         const styleName = styleId && styles.byId.has(styleId) ? styles.byId.get(styleId).name : "";
         const pDirect = readParagraphProps(pPr);
-        const pRunDirect = readRunProps(pPr ? firstChild(pPr, "rPr") : null);
-        const pEffective = resolveParagraphProps(styles, styleId, pDirect);
-        const runs = parseRuns(p, styles, styleId, pRunDirect);
+        const pEffective = formatting.paragraph;
+        const runs = parseRuns(p, formatting);
         const rawText = textOfNode(p).replace(/\u00a0/g, " ");
         const text = rawText.replace(/\s+/g, " ").trim();
-        const numPr = pPr ? firstChild(pPr, "numPr") : null;
-        const ilvl = numPr ? valueOf(firstChild(numPr, "ilvl")) : "";
-        const numId = numPr ? valueOf(firstChild(numPr, "numId")) : "";
-        const hasNumbering = Boolean(numId);
+        const ilvl = pEffective.ilvl === undefined ? "" : String(pEffective.ilvl);
+        const numId = pEffective.numId === undefined ? "" : String(pEffective.numId);
+        const hasNumbering = Boolean(numId && numId !== "0");
         const numberingInfo = getNumberingInfo(numbering, numId, ilvl);
         const imageRefs = extractParagraphImageRefs(p, rels);
         const images = imageRefs.length || countDesc(p, "drawing") + countDesc(p, "pict");
-        const pageBreakBefore = Boolean(pPr && firstChild(pPr, "pageBreakBefore"));
+        const pageBreakBefore = pEffective.pageBreakBefore === true;
         const hardPageBreak = Boolean(Array.from(p.getElementsByTagNameNS(W_NS, "br")).some(br => attr(br, "type") === "page"));
         const role = classifyParagraph(text, styleName, styleId, tableDepth, images);
         const runSummary = summarizeRuns(runs);
@@ -1679,6 +1796,7 @@
           rawText,
           styleId,
           styleName,
+          outlineLevel: pEffective.outlineLevel,
           role,
           inTable: tableDepth > 0,
           hasNumbering,
@@ -1686,6 +1804,7 @@
           numId,
           numbering: numberingInfo,
           numberingKind: describeNumberingInfo(numberingInfo),
+          listLabel: "",
           images,
           imageRefs,
           imageObjects: [],
@@ -1703,6 +1822,8 @@
         });
       });
 
+      assignListLabels(paragraphs, numbering);
+      refineParagraphRoles(paragraphs);
       return paragraphs;
     }
 
@@ -1728,6 +1849,7 @@
     async function attachParagraphImageSources(paragraphs, zip) {
       const objectUrls = [];
       const urlByName = new Map();
+      try {
       for (const paragraph of paragraphs) {
         const imageRefs = Array.isArray(paragraph.imageRefs) ? paragraph.imageRefs : [];
         paragraph.imageObjects = [];
@@ -1751,17 +1873,22 @@
         }
       }
       return objectUrls;
+      } catch (error) {
+        objectUrls.forEach(url => URL.revokeObjectURL(url));
+        throw error;
+      }
     }
 
-    function parseRuns(paragraph, styles, paragraphStyleId, paragraphRunDirect = {}) {
+    function parseRuns(paragraph, formatting) {
       const runs = [];
       Array.from(paragraph.getElementsByTagNameNS(W_NS, "r")).forEach(r => {
+        if (nearestAncestor(r, "p") !== paragraph) return;
         const text = textOfNode(r).replace(/\s+/g, " ");
         if (!text.trim()) return;
         const rPr = firstChild(r, "rPr");
         const runStyleId = rPr ? valueOf(firstChild(rPr, "rStyle")) : "";
         const direct = readRunProps(rPr);
-        const effective = resolveRunProps(styles, paragraphStyleId, paragraphRunDirect, runStyleId, direct);
+        const effective = runPropertiesForCheck(formatting.runProperties.get(r) || {}, text);
         runs.push({
           text,
           styleId: runStyleId,
@@ -1772,50 +1899,27 @@
       return runs;
     }
 
-    function resolveRunProps(styles, paragraphStyleId, paragraphDirect, runStyleId, direct) {
-      const merged = { ...styles.defaults.run };
-      mergeStyleChain(merged, styles, paragraphStyleId, "run");
-      Object.assign(merged, definedOnly(paragraphDirect || {}));
-      if (runStyleId) mergeStyleChain(merged, styles, runStyleId, "run");
-      const props = compactProps({ ...merged, ...definedOnly(direct) });
-      if (props.sizePt !== undefined) {
-        props.sizeSource = runSizeSource(styles, paragraphStyleId, paragraphDirect, runStyleId, direct);
-      }
-      return props;
-    }
-
-    function runSizeSource(styles, paragraphStyleId, paragraphDirect, runStyleId, direct) {
-      if (direct && direct.sizePt !== undefined) return "direct";
-      if (runStyleId && styleChainHasRunProp(styles, runStyleId, "sizePt")) return "runStyle";
-      if (paragraphDirect && paragraphDirect.sizePt !== undefined) return "paragraphDirect";
-      if (paragraphStyleId && styleChainHasRunProp(styles, paragraphStyleId, "sizePt")) return "paragraphStyle";
-      if (styles.defaults.run && styles.defaults.run.sizePt !== undefined) return "default";
-      return "";
-    }
-
-    function styleChainHasRunProp(styles, styleId, propName, seen = new Set()) {
-      if (!styleId || seen.has(styleId) || !styles.byId.has(styleId)) return false;
-      seen.add(styleId);
-      const style = styles.byId.get(styleId);
-      return Boolean(
-        style.run
-        && style.run[propName] !== undefined
-        || styleChainHasRunProp(styles, style.basedOn, propName, seen)
-      );
-    }
-
-    function resolveParagraphProps(styles, paragraphStyleId, direct) {
-      const merged = { ...styles.defaults.paragraph };
-      mergeStyleChain(merged, styles, paragraphStyleId, "paragraph");
-      return compactProps({ ...merged, ...definedOnly(direct) });
-    }
-
-    function mergeStyleChain(target, styles, styleId, propName, seen = new Set()) {
-      if (!styleId || seen.has(styleId) || !styles.byId.has(styleId)) return;
-      seen.add(styleId);
-      const style = styles.byId.get(styleId);
-      mergeStyleChain(target, styles, style.basedOn, propName, seen);
-      Object.assign(target, definedOnly(style[propName] || {}));
+    function runPropertiesForCheck(props, text) {
+      const complex = props.cs === true || props.rtl === true;
+      const fontSlots = complex ? [props.csFont] : [
+        ...(/[\x21-\x7e]/.test(text) ? [props.ascii] : []),
+        ...(/[^\x00-\x7f\s]/.test(text) ? [props.hAnsi] : [])
+      ];
+      const eastAsian = props.fontHint === "eastAsia" || /[\u2e80-\u9fff\uac00-\ud7af]/.test(text);
+      const fonts = [...new Set(fontSlots.filter(font => typeof font === "string" && !font.startsWith("?")))];
+      const size = complex ? props.szCs : props.sz;
+      return {
+        font: fonts.join(", "), fontFamilies: fonts,
+        fontUnknown: eastAsian || !fontSlots.length || fontSlots.some(font => !font || font.startsWith("?")),
+        sizePt: Number.isFinite(size) ? size : undefined,
+        sizeSource: Number.isFinite(size) ? "resolved" : "",
+        bold: complex ? props.bCs : props.b,
+        italic: complex ? props.iCs : props.i,
+        underline: props.underline === null || props.underline === undefined ? undefined : props.underline !== "нет",
+        color: typeof props.color === "string" && !props.color.startsWith("?") ? props.color : undefined,
+        colorUnknown: !props.color || String(props.color).startsWith("?"),
+        vertAlign: props.position
+      };
     }
 
     function readRunProps(rPr) {
@@ -1858,6 +1962,7 @@
       const spacing = firstChild(pPr, "spacing");
       const ind = firstChild(pPr, "ind");
       const jc = firstChild(pPr, "jc");
+      const numPr = firstChild(pPr, "numPr");
       return compactProps({
         align: jc ? valueOf(jc) : undefined,
         line: spacing ? numberOrUndefined(attr(spacing, "line")) : undefined,
@@ -1869,7 +1974,10 @@
         firstLineMm: ind && attr(ind, "firstLine") ? twipsToMm(Number(attr(ind, "firstLine"))) : undefined,
         hangingMm: ind && attr(ind, "hanging") ? twipsToMm(Number(attr(ind, "hanging"))) : undefined,
         leftMm: ind && attr(ind, "left") ? twipsToMm(Number(attr(ind, "left"))) : undefined,
-        rightMm: ind && attr(ind, "right") ? twipsToMm(Number(attr(ind, "right"))) : undefined
+        rightMm: ind && attr(ind, "right") ? twipsToMm(Number(attr(ind, "right"))) : undefined,
+        numId: numPr && firstChild(numPr, "numId") ? valueOf(firstChild(numPr, "numId")) : undefined,
+        ilvl: numPr && firstChild(numPr, "ilvl") ? valueOf(firstChild(numPr, "ilvl")) : undefined,
+        outlineLevel: numberOrUndefined(valueOf(firstChild(pPr, "outlineLvl")))
       });
     }
 
@@ -1880,11 +1988,34 @@
       if (inTable) return "tableText";
       if (/heading|заголовок/i.test(styleName) || /^Heading/i.test(styleId)) return "heading";
       if (MAIN_SECTIONS.test(normalized)) return "section";
-      if (/^\d+(\.\d+)*\.?\s+\S/.test(text)) return "heading";
       if (/^(рис\.?|рисунок)\s*\d+/i.test(text)) return "figureCaption";
       if (/^таблица\s*\d+/i.test(text)) return "tableCaption";
       if (/^приложение\s+[а-яa-z0-9]/i.test(text)) return "section";
       return "body";
+    }
+
+    function paragraphHeadingText(p) {
+      return normalizeHeading(addVisibleListLabel(p.text, p));
+    }
+
+    function isStructuralHeading(p) {
+      return !p.inTable && !p.isToc && !p.isTitlePage && ["heading", "section"].includes(p.role);
+    }
+
+    function refineParagraphRoles(paragraphs) {
+      let inSources = false;
+      paragraphs.forEach(p => {
+        if (p.inTable) return;
+        if (isSourcesSection(p.text)) { inSources = true; p.role = "section"; return; }
+        if (/^приложение(?:\s|$)/iu.test(p.text)) inSources = false;
+        if (inSources) { p.role = "body"; p.isSourceItem = true; return; }
+        if (Number.isInteger(p.outlineLevel) && p.outlineLevel >= 0 && p.outlineLevel < 9) p.role = "heading";
+        if (p.role !== "body" || p.hasNumbering || p.text.length > 180 || /[.!?;:]$/.test(p.text)) return;
+        const numbered = p.text.match(/^(\d+(?:\.\d+)*)\.?\s+\S/);
+        if (numbered && (numbered[1].includes(".") || /^\d+\s+[А-ЯЁA-Z]/u.test(p.text)
+          || isParagraphBold(p) || isCenteredAlignment(p.props.align))) p.role = "heading";
+        if (/^глава\s+\d+(?:\s|\.|$)/iu.test(p.text)) p.role = "heading";
+      });
     }
 
     function assignSections(paragraphs) {
@@ -1897,9 +2028,9 @@
       paragraphs.forEach((p, i) => {
         if (titleEndIndex >= 0 && i <= titleEndIndex) p.isTitlePage = true;
         if (tocIndex >= 0 && introIndex > tocIndex && i > tocIndex && i < introIndex) p.isToc = true;
-        const heading = normalizeHeading(p.text);
-        const chapterMatch = heading.match(/^(\d+)(?:\.(\d+))*\.?\s*(.*)$/);
-        if (MAIN_SECTIONS.test(heading) || chapterMatch || /^приложение\b/i.test(heading)) {
+        const heading = paragraphHeadingText(p);
+        const chapterMatch = heading.match(/^(?:глава\s+)?(\d+)(?:\.\d+)*\.?\s+\S/u);
+        if (isStructuralHeading(p) && (MAIN_SECTIONS.test(heading) || chapterMatch || /^приложение(?:\s|$)/iu.test(heading))) {
           current = p.text || current;
           currentKey = chapterMatch ? `chapter-${chapterMatch[1]}` : heading.toLowerCase();
         }
@@ -1909,16 +2040,24 @@
     }
 
     function detectTitlePageEndIndex(paragraphs, tocIndex) {
-      const kostromaIndex = paragraphs.findIndex(p => /^кострома\b/i.test(normalizeHeading(p.text)));
+      const kostromaIndex = paragraphs.findIndex(p => /^кострома(?:\s|$)/iu.test(normalizeHeading(p.text)));
       const firstBreakIndex = paragraphs.findIndex((p, index) => index > 0 && (p.pageBreakBefore || paragraphs[index - 1].hardPageBreak));
-      const candidates = [kostromaIndex, firstBreakIndex, tocIndex >= 0 ? tocIndex - 1 : -1].filter(index => index >= 0);
+      const candidates = [kostromaIndex, firstBreakIndex >= 0 ? firstBreakIndex - 1 : -1, tocIndex >= 0 ? tocIndex - 1 : -1].filter(index => index >= 0);
       return candidates.length ? Math.min(...candidates) : -1;
     }
 
-    async function parseSections(documentXml, rels, zip) {
-      const sectPrs = Array.from(documentXml.getElementsByTagNameNS(W_NS, "sectPr"));
+    async function parseSections(documentXml, rels, zip, paragraphs = []) {
+      const paragraphNodes = Array.from(documentXml.getElementsByTagNameNS(W_NS, "p"));
+      const paragraphIndexes = new Map(paragraphNodes.map((node, index) => [node, index + 1]));
+      const sectPrs = Array.from(documentXml.getElementsByTagNameNS(W_NS, "sectPr"))
+        .filter(node => node.parentNode.localName === "body" || (node.parentNode.localName === "pPr" && node.parentNode.parentNode.localName === "p"));
       const sections = [];
+      let startParagraphIndex = 1;
       for (const sectPr of sectPrs) {
+        const endParagraphIndex = paragraphIndexes.get(nearestAncestor(sectPr, "p")) || paragraphNodes.length;
+        for (let index = startParagraphIndex - 1; index < endParagraphIndex; index++) {
+          if (paragraphs[index]) paragraphs[index].wordSectionIndex = sections.length;
+        }
         const pgMar = firstChild(sectPr, "pgMar");
         const pgSz = firstChild(sectPr, "pgSz");
         const footerRefs = Array.from(sectPr.getElementsByTagNameNS(W_NS, "footerReference")).map(ref => {
@@ -1953,7 +2092,10 @@
         }
 
         sections.push({
-          titlePageDifferentFirst: Boolean(firstChild(sectPr, "titlePg")),
+          index: sections.length + 1,
+          startParagraphIndex,
+          endParagraphIndex,
+          titlePageDifferentFirst: readToggleProp(firstChild(sectPr, "titlePg")) === true,
           pageSize: pgSz ? {
             widthMm: twipsToMm(Number(attr(pgSz, "w"))),
             heightMm: twipsToMm(Number(attr(pgSz, "h"))),
@@ -1967,6 +2109,7 @@
           } : null,
           footerRefs
         });
+        startParagraphIndex = endParagraphIndex + 1;
       }
       return sections;
     }
@@ -1996,6 +2139,7 @@
           anchorId: anchorParagraph ? anchorParagraph.anchorId : "",
           anchorText: anchorParagraph ? anchorParagraph.text : "",
           section,
+          wordSectionIndex: anchorParagraph ? anchorParagraph.wordSectionIndex : undefined,
           widthInfo: readTableWidthInfo(tbl),
           preview: text.slice(0, 160)
         };
@@ -2181,7 +2325,8 @@
         okCount,
         facts,
         issues,
-        aiXml: ""
+        aiMarkdown: "",
+        aiFormattingMarkdown: ""
       };
     }
 
@@ -2296,7 +2441,16 @@
     }
 
     function checkLayout(parsed, add) {
-      const firstSection = parsed.sections[0];
+      if (!parsed.sections.length) return checkSectionLayout(null, add);
+      parsed.sections.forEach((section, index) => checkSectionLayout(section, issue => add({
+        ...issue,
+        section: `Раздел Word ${index + 1}`,
+        paragraphIndex: section.startParagraphIndex || null,
+        message: `Раздел Word ${index + 1}. ${issue.message}`
+      })));
+    }
+
+    function checkSectionLayout(firstSection, add) {
       if (!firstSection || !firstSection.margins) {
         add({
           severity: "critical",
@@ -2428,11 +2582,11 @@
         .filter(({ r }) => r.text.trim().length > 1);
 
       const badFonts = mainRuns.filter(({ r }) => {
-        const font = (r.props.font || "").toLowerCase();
-        if (!font) return false;
-        return !/times new roman/.test(font) && !/symbol|wingdings|cambria math/i.test(font);
+        const fonts = r.props.fontFamilies || (r.props.font ? [r.props.font] : []);
+        return fonts.some(font => !/^times new roman$/i.test(font) && !/symbol|wingdings|cambria math/i.test(font));
       });
-      const missingFonts = mainRuns.filter(({ r }) => !r.props.font);
+      const missingFonts = mainRuns.filter(({ r }) => !r.props.font || r.props.fontUnknown);
+      const missingSizes = fontSizeRuns.filter(({ r }) => !isReliableFontSizeForCheck(r));
       const badSizes = fontSizeRuns.filter(({ p, r }) => {
         const size = r.props.sizePt;
         return isReliableFontSizeForCheck(r) && size !== undefined && !isAllowedFontSizeForParagraph(p, size);
@@ -2450,6 +2604,7 @@
           message: `Фрагментов с другим шрифтом: ${badFonts.length}.`,
           fragment: sampleFragments(badFonts, item => `${item.r.text.trim()} [${item.r.props.font}]`),
           paragraphIndex: badFonts[0].p.index,
+          examples: paragraphExamples(badFonts, item => item.r.text),
           section: badFonts[0].p.section,
           recommendation: "Выделить основной текст и применить Times New Roman.",
           confidence: "high"
@@ -2458,8 +2613,8 @@
         add({
           severity: "info",
           rule: "FONT_FAMILY_INHERITED",
-          title: "Часть шрифта задана через наследование",
-          message: "Прямой шрифт не указан у части фрагментов, проверка использовала стили Word.",
+          title: "Шрифт части текста не удалось определить",
+          message: "Часть значений не разрешена после обработки стилей или задана через тему Word. Соответствие этих фрагментов не проверено.",
           recommendation: "Если визуально шрифт отличается, очистить форматирование и применить стиль основного текста.",
           confidence: "medium"
         });
@@ -2481,9 +2636,17 @@
           message: `Фрагментов с недопустимым размером: ${badSizes.length}.`,
           fragment: sampleFragments(badSizes, formatFontSizeFragment),
           paragraphIndex: badSizes[0].p.index,
+          examples: paragraphExamples(badSizes, item => item.r.text),
           section: badSizes[0].p.section,
           recommendation: "Для основного текста установить размер 14 пт. В таблицах допустим размер 12 или 14 пт.",
           confidence: "high"
+        });
+      } else if (missingSizes.length || !fontSizeRuns.length) {
+        add({
+          severity: "info", rule: "FONT_SIZE_UNDETERMINED",
+          title: "Размер части текста не удалось проверить",
+          message: `Фрагментов с неопределённым размером: ${missingSizes.length}. Проверяемых фрагментов: ${fontSizeRuns.length - missingSizes.length}.`,
+          recommendation: "Проверить размер текста в Word.", confidence: "low"
         });
       } else {
         add({
@@ -2532,6 +2695,7 @@
           message: `Полужирных фрагментов в обычном тексте: ${boldRuns.length}. Отдельные слова и символы не должны выделяться полужирным. Заголовки и центрированные строки заглавными буквами игнорируются.`,
           fragment: sampleFragments(boldRuns, item => `${item.r.text.trim()} [абзац: ${shorten(item.p.text, 120)}]`),
           paragraphIndex: boldRuns[0].p.index,
+          examples: paragraphExamples(boldRuns, item => item.r.text),
           section: boldRuns[0].p.section,
           recommendation: "Убрать полужирное начертание у отдельных слов и символов в обычном тексте. Полужирный оставить только там, где он требуется правилами оформления.",
           confidence: "medium"
@@ -2555,6 +2719,7 @@
           message: `Подчёркнутых фрагментов без соседнего символа «_»: ${underlineRuns.length}. Подчёркивание в обычном тексте не допускается.`,
           fragment: sampleFragments(underlineRuns, item => `${item.r.text.trim()} [абзац: ${shorten(item.p.text, 120)}]`),
           paragraphIndex: underlineRuns[0].p.index,
+          examples: paragraphExamples(underlineRuns, item => item.r.text),
           section: underlineRuns[0].p.section,
           recommendation: "Убрать подчёркивание. Если подчёркивание используется как специальное оформление с символами «_», убедиться, что рядом с фрагментом есть подчёркивания.",
           confidence: "medium"
@@ -2578,6 +2743,7 @@
           message: `Фрагментов курсивом в обычном тексте: ${italicRuns.length}. Наклонный текст не допускается.`,
           fragment: sampleFragments(italicRuns, item => `${item.r.text.trim()} [абзац: ${shorten(item.p.text, 120)}]`),
           paragraphIndex: italicRuns[0].p.index,
+          examples: paragraphExamples(italicRuns, item => item.r.text),
           section: italicRuns[0].p.section,
           recommendation: "Убрать курсивное начертание в обычном тексте.",
           confidence: "medium"
@@ -2599,11 +2765,12 @@
       const allContentParagraphs = parsed.paragraphs.filter(p => p.text || p.images);
       const badLine = main.filter(p => p.props.line && !isOneAndHalf(p.props));
       const missingLine = main.filter(p => !p.props.line);
-      const badIndent = main.filter(p => p.text.length > 80 && p.props.firstLineMm !== undefined && !near(p.props.firstLineMm, 12.5, 1.5));
+      const badIndent = main.filter(p => p.text.length > 80 && Number.isFinite(p.props.firstLineMm) && !near(p.props.firstLineMm, 12.5, 1.5));
       const missingIndent = main.filter(p => p.text.length > 80 && p.props.firstLineMm === undefined && !p.hasNumbering && !isLikelyCenteredTableSubtitle(p));
       const alignCandidates = parsed.paragraphs.filter(isJustifyAlignmentCheckCandidate);
       const badAlign = alignCandidates.filter(p => isLeftAlignment(p.props.align));
-      const badParagraphSpacing = allContentParagraphs.filter(p => !hasZeroParagraphSpacing(p.props));
+      const unknownParagraphSpacing = allContentParagraphs.filter(p => !isParagraphSpacingKnown(p.props));
+      const badParagraphSpacing = allContentParagraphs.filter(p => isParagraphSpacingKnown(p.props) && !hasZeroParagraphSpacing(p.props));
       const figureCaptions = parsed.paragraphs.filter(p => p.role === "figureCaption");
       const badFigureCaptionNames = figureCaptions.filter(p => !isValidFigureCaptionText(p.text));
       const badFigureCaptionFormatting = figureCaptions.filter(p => !isCenteredAlignment(p.props.align) || hasParagraphFirstLineIndent(p.props));
@@ -2623,6 +2790,7 @@
           message: `Абзацев с другим интервалом: ${badLine.length}.`,
           fragment: sampleFragments(badLine, p => `${p.text} [line=${p.props.line}, rule=${p.props.lineRule || ""}]`),
           paragraphIndex: badLine[0].index,
+          examples: paragraphExamples(badLine),
           section: badLine[0].section,
           recommendation: "Для основного текста установить полуторный межстрочный интервал.",
           confidence: "high"
@@ -2653,11 +2821,20 @@
           rule: "PARAGRAPH_SPACING_ZERO",
           title: "Найдены интервалы до или после абзаца",
           message: `Абзацев с ненулевым интервалом до/после: ${badParagraphSpacing.length}. Требование применяется ко всему документу: интервал до и после любого абзаца должен быть 0 пт.`,
-          fragment: sampleFragments(badParagraphSpacing, p => `${p.text || "[объект без текста]"} [до=${formatParagraphSpacing(p.props, "before")} пт, после=${formatParagraphSpacing(p.props, "after")} пт]`),
+          fragment: sampleFragments(badParagraphSpacing, p => `${p.text || "[объект без текста]"} [до=${formatParagraphSpacing(p.props, "before")}, после=${formatParagraphSpacing(p.props, "after")}]`),
           paragraphIndex: badParagraphSpacing[0].index,
+          examples: paragraphExamples(badParagraphSpacing),
           section: badParagraphSpacing[0].section,
           recommendation: "В настройках абзаца установить «Интервал перед: 0 пт» и «Интервал после: 0 пт».",
           confidence: "high"
+        });
+      } else if (unknownParagraphSpacing.length) {
+        add({
+          severity: "info", rule: "PARAGRAPH_SPACING_UNDETERMINED",
+          title: "Интервалы части абзацев не удалось проверить",
+          message: `Абзацев с неопределёнными интервалами: ${unknownParagraphSpacing.length}.`,
+          examples: paragraphExamples(unknownParagraphSpacing),
+          recommendation: "Проверить интервалы перед и после абзацев в Word.", confidence: "low"
         });
       } else {
         add({
@@ -2679,6 +2856,7 @@
           message: `Отклонений по явному отступу: ${badIndent.length}; абзацев без явного отступа: ${missingIndent.length}. Требование правил: 1,25 см.`,
           fragment: sampleFragments([first], p => `${p.text} [отступ=${p.props.firstLineMm === undefined ? "не указан" : fmt(p.props.firstLineMm) + " мм"}]`),
           paragraphIndex: first.index,
+          examples: paragraphExamples([...badIndent, ...missingIndent]),
           section: first.section,
           recommendation: "Убедиться, что для основного текста задан отступ первой строки 1,25 см.",
           confidence: badIndent.length ? "high" : "medium"
@@ -2702,6 +2880,7 @@
           message: `Абзацев с выравниванием по центру и отступом первой строки: ${centeredWithIndent.length}. Отступ визуально смещает центрированный текст.`,
           fragment: sampleFragments(centeredWithIndent, p => `${p.text || "[объект без текста]"} [отступ=${formatFirstLineIndent(p.props)}]`),
           paragraphIndex: centeredWithIndent[0].index,
+          examples: paragraphExamples(centeredWithIndent),
           section: centeredWithIndent[0].section,
           recommendation: "Для центрированных абзацев убрать отступ первой строки.",
           confidence: "high"
@@ -2739,6 +2918,7 @@
           message: `Абзацев с выравниванием влево: ${badAlign.length}. Проверка не применяется к титульному листу, оглавлению, заголовкам и подписям рисунков/таблиц.`,
           fragment: sampleFragments(badAlign, p => `${p.text} [align=${formatAlignment(p.props.align)}]`),
           paragraphIndex: badAlign[0].index,
+          examples: paragraphExamples(badAlign),
           section: badAlign[0].section,
           recommendation: "Для обычного текста установить выравнивание по ширине.",
           confidence: "medium"
@@ -2762,6 +2942,7 @@
           message: `Подписей рисунков с неверным форматом: ${badFigureCaptionNames.length}. Требуется формат «Рис. 1. Название рисунка» или «Рис. 1.1. Название рисунка»: пробел после «Рис.» и точки после цифр.`,
           fragment: sampleFragments(badFigureCaptionNames, p => `${p.text} [${figureCaptionFormatReason(p.text)}]`),
           paragraphIndex: badFigureCaptionNames[0].index,
+          examples: paragraphExamples(badFigureCaptionNames),
           section: badFigureCaptionNames[0].section,
           recommendation: "Оформить подпись по шаблону «Рис. 1. Название рисунка» или «Рис. 1.1. Название рисунка».",
           confidence: "high"
@@ -2785,6 +2966,7 @@
           message: `Подписей рисунков с неверным выравниванием или отступом: ${badFigureCaptionFormatting.length}. Абзацный отступ визуально смещает подпись относительно центра.`,
           fragment: sampleFragments(badFigureCaptionFormatting, p => `${p.text} [align=${formatAlignment(p.props.align)}, отступ=${formatFirstLineIndent(p.props)}]`),
           paragraphIndex: badFigureCaptionFormatting[0].index,
+          examples: paragraphExamples(badFigureCaptionFormatting),
           section: badFigureCaptionFormatting[0].section,
           recommendation: "Для подписи рисунка установить выравнивание по центру и убрать отступ первой строки.",
           confidence: "medium"
@@ -2831,13 +3013,13 @@
     }
 
     function checkStructure(parsed, add) {
-      const headingsText = parsed.paragraphs.map(p => normalizeHeading(p.text)).filter(Boolean);
+      const headingsText = parsed.paragraphs.filter(isStructuralHeading).map(paragraphHeadingText).filter(Boolean);
       const has = regex => headingsText.some(h => regex.test(h));
       const required = [
         ["CONTENTS", "Содержание или оглавление", /^(содержание|оглавление)$/i],
         ["INTRO", "Введение", /^введение$/i],
-        ["CHAPTER_1", "Глава или раздел 1", /^1\.?\s+/i],
-        ["CHAPTER_2", "Глава или раздел 2", /^2\.?\s+/i],
+        ["CHAPTER_1", "Глава или раздел 1", /^(?:глава\s+)?1\.?\s+/i],
+        ["CHAPTER_2", "Глава или раздел 2", /^(?:глава\s+)?2\.?\s+/i],
         ["CONCLUSION", "Заключение", /^заключение$/i],
         ["SOURCES", "Список использованных источников", /^(список использованных источников|список источников|библиографический список)$/i]
       ];
@@ -2912,12 +3094,18 @@
       const terminalNumericList = getTerminalNumericListIndexes(parsed.paragraphs);
       const bodyBeforeSources = sourceStart >= 0 ? parsed.paragraphs.slice(0, sourceStart) : parsed.paragraphs;
       const citationNumbers = [];
-      bodyBeforeSources.forEach(p => {
-        const re = /\[(\d+)(?:[^\]]*)\]/g;
-        let match;
-        while ((match = re.exec(p.text))) citationNumbers.push(Number(match[1]));
+      const invalidCitations = [];
+      bodyBeforeSources.filter(p => !p.isToc && !p.isTitlePage).forEach(p => {
+        const found = parseCitationNumbers(p.text);
+        found.numbers.forEach(number => citationNumbers.push(number));
+        found.invalid.forEach(snippet => invalidCitations.push({ paragraphIndex: p.index, snippet }));
       });
       const uniqueCitations = Array.from(new Set(citationNumbers)).sort((a, b) => a - b);
+      const sourceNumbers = new Set(sourceItems.map(p => {
+        const text = p.hasNumbering && p.listLabel ? p.listLabel : p.text;
+        const match = String(text).match(/^\[?(\d+)/);
+        return match ? Number(match[1]) : null;
+      }).filter(number => Number.isSafeInteger(number) && number > 0));
 
       if (sourceStart < 0) {
         add({
@@ -2973,14 +3161,14 @@
         }
       }
 
-      if (sourceStart >= 0 && sourceItems.length < 15) {
+      if (sourceStart >= 0 && sourceItems.length < MIN_SOURCE_COUNT) {
         add({
           severity: "critical",
           rule: "SOURCES_COUNT",
-          title: "Источников меньше 15",
+          title: `Источников меньше ${MIN_SOURCE_COUNT}`,
           message: `Найдено позиций списка: ${sourceItems.length}.`,
           fragment: sampleFragments(sourceItems.slice(0, 3), p => p.text),
-          recommendation: "Расширить список источников минимум до 15 позиций.",
+          recommendation: `Расширить список источников минимум до ${MIN_SOURCE_COUNT} позиций.`,
           confidence: "medium"
         });
       } else if (sourceStart >= 0) {
@@ -2994,7 +3182,18 @@
         });
       }
 
-      if (!citationNumbers.length) {
+      if (invalidCitations.length) {
+        add({
+          severity: "warning", rule: "CITATIONS_SEQUENCE",
+          title: "Часть номеров ссылок не удалось разобрать",
+          message: "В ссылках обнаружены недопустимые номера или слишком большие диапазоны. Эти ссылки не включены в проверку соответствия источникам.",
+          paragraphIndex: invalidCitations[0].paragraphIndex,
+          examples: invalidCitations,
+          fragment: sampleFragments(invalidCitations, item => item.snippet),
+          recommendation: "Проверить числа и диапазоны в квадратных скобках.", confidence: "high"
+        });
+      }
+      if (!citationNumbers.length && !invalidCitations.length) {
         add({
           severity: "critical",
           rule: "CITATIONS_MISSING",
@@ -3003,9 +3202,8 @@
           recommendation: "Добавить ссылки на источники в формате [1], [2, с. 67] и т. п.",
           confidence: "high"
         });
-      } else {
-        const maxSource = sourceItems.length;
-        const outOfRange = maxSource ? uniqueCitations.filter(n => n > maxSource) : [];
+      } else if (citationNumbers.length) {
+        const outOfRange = sourceStart >= 0 ? uniqueCitations.filter(n => !sourceNumbers.has(n)) : [];
         const skipped = findSkippedNumbers(uniqueCitations);
         if (outOfRange.length || skipped.length) {
           add({
@@ -3016,7 +3214,7 @@
             recommendation: "Сверить номера ссылок с порядком списка источников.",
             confidence: "medium"
           });
-        } else {
+        } else if (!invalidCitations.length) {
           add({
             severity: "ok",
             rule: "CITATIONS_PRESENT",
@@ -3029,10 +3227,34 @@
       }
     }
 
+    function parseCitationNumbers(text) {
+      const numbers = new Set();
+      const invalid = [];
+      for (const match of String(text || "").matchAll(/\[([^\]\n]+)\]/g)) {
+        if (!/^\d/.test(match[1])) continue;
+        const content = match[1].replace(/[,;]\s*(?:с|c|стр)\.?\s*\d.*$/iu, "").trim();
+        if (!/^\d+(?:\s*[,;–—-]\s*\d+)*$/u.test(content)) continue;
+        const values = new Set();
+        let valid = true;
+        for (const item of content.split(/[,;]/)) {
+          const range = item.trim().split(/\s*[-–—]\s*/).map(Number);
+          const [start, end = start] = range;
+          if (range.length > 2 || !Number.isSafeInteger(start) || !Number.isSafeInteger(end)
+            || start < 1 || end < start || end > 1000000 || end - start > 1000 || values.size + end - start + 1 > 1000) {
+            valid = false; break;
+          }
+          for (let number = start; number <= end; number++) values.add(number);
+        }
+        if (valid) values.forEach(number => numbers.add(number));
+        else invalid.push(match[0]);
+      }
+      return { numbers: [...numbers], invalid };
+    }
+
     function checkNumbering(parsed, add) {
       const numericHeadings = parsed.paragraphs
-        .filter(p => !p.isToc)
-        .map(p => ({ p, match: normalizeHeading(p.text).match(/^(\d+(?:\.\d+)*)\.?\s+\S/) }))
+        .filter(p => isStructuralHeading(p) && !p.isSourceItem)
+        .map(p => ({ p, match: paragraphHeadingText(p).match(/^(?:глава\s+)?(\d+(?:\.\d+)*)\.?\s+\S/) }))
         .filter(item => item.match)
         .map(item => ({ p: item.p, number: item.match[1], parts: item.match[1].split(".").map(Number) }));
 
@@ -3342,7 +3564,7 @@
       }
       return paragraphs
         .slice(sourceStart + 1)
-        .filter(p => p.text && !/^приложение\b/i.test(p.text));
+        .filter(p => p.text && !/^приложение(?:\s|$)/iu.test(p.text));
     }
 
     function getContentAfterSourcesHeading(paragraphs) {
@@ -3440,17 +3662,19 @@
     function checkTableWidths(parsed, add) {
       if (!parsed.tables.length) return;
 
-      const contentWidthMm = getPageContentWidthMm(parsed.sections[0]);
-      if (!Number.isFinite(contentWidthMm) || contentWidthMm <= 0) return;
-
       const checkedTables = parsed.tables
-        .map(table => resolveTableWidthForCheck(table, contentWidthMm))
-        .filter(item => item.widthMm !== null);
+        .map(table => {
+          const section = Number.isInteger(table.wordSectionIndex) ? parsed.sections[table.wordSectionIndex]
+            : parsed.sections.find(s => table.paragraphIndex >= s.startParagraphIndex && table.paragraphIndex <= s.endParagraphIndex)
+              || (parsed.sections.length === 1 ? parsed.sections[0] : null);
+          return resolveTableWidthForCheck(table, getPageContentWidthMm(section));
+        })
+        .filter(item => item.widthMm !== null && Number.isFinite(item.expectedWidthMm) && item.expectedWidthMm > 0);
       const unknownTables = parsed.tables.filter(table =>
         !checkedTables.some(item => item.table.index === table.index)
       );
       const rawBadTables = checkedTables.filter(item =>
-        !near(item.widthMm, contentWidthMm, TABLE_WIDTH_TOLERANCE_MM) ||
+        !near(item.widthMm, item.expectedWidthMm, TABLE_WIDTH_TOLERANCE_MM) ||
         !near(item.indentMm, 0, TABLE_WIDTH_TOLERANCE_MM)
       );
       const badTables = dedupeTableWidthIssues(rawBadTables);
@@ -3464,7 +3688,7 @@
           message: [
             `Замечаний по ширине таблиц: ${badTables.length}.`,
             duplicateTableFragments ? `Повторяющихся фрагментов строк с той же шириной скрыто: ${duplicateTableFragments}.` : "",
-            `Для первого замечания: сейчас ${fmt(badTables[0].widthMm)} мм, должно быть ${fmt(contentWidthMm)} мм.`
+            `Для первого замечания: сейчас ${fmt(badTables[0].widthMm)} мм, должно быть ${fmt(badTables[0].expectedWidthMm)} мм.`
           ].filter(Boolean).join(" "),
           fragment: sampleFragments(badTables, formatTableWidthFragment),
           paragraphIndex: badTables[0].table.paragraphIndex,
@@ -3503,7 +3727,7 @@
           severity: "ok",
           rule: "TABLE_WIDTH",
           title: "Ширина таблиц соответствует рабочей ширине страницы",
-          message: `Проверено таблиц: ${checkedTables.length}. Рабочая ширина страницы: ${fmt(contentWidthMm)} мм.`,
+          message: `Проверено таблиц: ${checkedTables.length}. Каждая таблица сопоставлена с рабочей шириной своего раздела Word.`,
           recommendation: "Без действий."
         });
       }
@@ -3661,7 +3885,7 @@
     function checkAcademicStyle(parsed, add) {
       const body = parsed.paragraphs.filter(p => isMainTextParagraph(p) && p.text.length > 20);
       const firstPerson = [];
-      const re = /\b(я|мною|мне|меня|мой|моя|моё|мои|мы|нами|нам|нас|наш|наша|наше|наши|считаю|считаем)\b/giu;
+      const re = /(?<![\p{L}\p{N}_])(я|мною|мне|меня|мой|моя|моё|мои|мы|нами|нам|нас|наш|наша|наше|наши|считаю|считаем)(?![\p{L}\p{N}_])/giu;
       body.forEach(p => {
         if (re.test(p.text)) firstPerson.push(p);
         re.lastIndex = 0;
@@ -3674,6 +3898,7 @@
           message: `Подозрительных абзацев: ${firstPerson.length}.`,
           fragment: sampleFragments(firstPerson, p => p.text),
           paragraphIndex: firstPerson[0].index,
+          examples: paragraphExamples(firstPerson),
           section: firstPerson[0].section,
           recommendation: "Заменить «я/мы» на обезличенные формулировки: «в работе рассмотрено», «было разработано».",
           confidence: "medium"
@@ -3871,7 +4096,8 @@
       const { report } = state;
       els.emptyState.classList.add("hidden");
       els.results.classList.remove("hidden");
-      els.exportXmlBtn.disabled = false;
+      els.exportMarkdownBtn.disabled = false;
+      els.exportFormattingMarkdownBtn.disabled = false;
       els.exportReportBtn.disabled = false;
       els.exportOptimizedDocxBtn.disabled = !state.parsed.media.length;
       els.exportStrongOptimizedDocxBtn.disabled = !state.parsed.media.length;
@@ -3886,7 +4112,7 @@
       renderIssues();
       renderDocumentView();
       renderStructure();
-      renderXml();
+      renderMarkdown();
       renderRawXml();
     }
 
@@ -4157,7 +4383,6 @@
       if (!example) return;
       state.activeIssueId = issue.id;
       switchTab("document");
-      renderDocumentView();
       scheduleDocumentTargetJump(example);
     }
 
@@ -4555,8 +4780,11 @@
       `;
     }
 
-    function renderXml() {
-      els.aiXml.value = state.report.aiXml;
+    function renderMarkdown() {
+      if (!state.report) return;
+      els.aiMarkdown.value = els.markdownVariantSelect.value === "formatting"
+        ? state.report.aiFormattingMarkdown
+        : state.report.aiMarkdown;
     }
 
     function renderRawXml() {
@@ -4583,6 +4811,8 @@
 
     async function exportOptimizedDocx(presetName = "normal") {
       if (!state.file || !state.parsed) return;
+      const { file, parsed, loadToken } = state;
+      const isCurrent = () => state.loadToken === loadToken && state.parsed === parsed;
 
       const preset = IMAGE_OPTIMIZATION_PRESETS[presetName] || IMAGE_OPTIMIZATION_PRESETS.normal;
       const activeButton = presetName === "strong" ? els.exportStrongOptimizedDocxBtn : els.exportOptimizedDocxBtn;
@@ -4592,33 +4822,39 @@
       showOptimizationStatus(`<span class="loader"></span>${escapeHtml(preset.progress)}`);
 
       try {
-        const result = await optimizeDocxImages(state.parsed.zip, preset);
+        const result = await optimizeDocxImages(parsed.zip, preset);
+        if (!isCurrent()) return;
         if (!result.replacements.size) {
           showOptimizationStatus("Изображения уже достаточно лёгкие или используют неподдерживаемый формат.", "muted");
           return;
         }
 
-        const blob = await buildOptimizedDocxBlob(state.parsed.zip, result.replacements);
-        const savedBytes = Math.max(0, state.file.size - blob.size);
+        const blob = await buildOptimizedDocxBlob(parsed.zip, result.replacements);
+        if (!isCurrent()) return;
+        const savedBytes = Math.max(0, file.size - blob.size);
         downloadBlob(
-          `${safeBaseName(state.file.name)}${preset.suffix}.docx`,
+          `${safeBaseName(file.name)}${preset.suffix}.docx`,
           blob
         );
         showOptimizationStatus(
-          `Готово: ${formatBytes(state.file.size)} → ${formatBytes(blob.size)}, сэкономлено ${formatBytes(savedBytes)}. ` +
+          `Готово: ${formatBytes(file.size)} → ${formatBytes(blob.size)}, сэкономлено ${formatBytes(savedBytes)}. ` +
           `Сжато изображений: ${result.optimizedCount}, пропущено: ${result.skippedCount}.`,
           "ok"
         );
       } catch (error) {
-        showOptimizationStatus(`Не удалось сжать DOCX: ${escapeHtml(error.message)}`, "critical");
+        if (isCurrent()) showOptimizationStatus(`Не удалось сжать DOCX: ${escapeHtml(error.message)}`, "critical");
       } finally {
-        activeButton.textContent = originalText;
-        setOptimizationButtonsDisabled(!state.report || !state.parsed || !state.parsed.media.length);
+        if (isCurrent()) {
+          activeButton.textContent = originalText;
+          setOptimizationButtonsDisabled(!state.report || !parsed.media.length);
+        }
       }
     }
 
     async function exportPlaceholderDocx() {
       if (!state.file || !state.parsed || !state.parsed.media.length) return;
+      const { file, parsed, loadToken } = state;
+      const isCurrent = () => state.loadToken === loadToken && state.parsed === parsed;
 
       const originalText = els.exportPlaceholderDocxBtn.textContent;
       setOptimizationButtonsDisabled(true);
@@ -4626,22 +4862,25 @@
       showOptimizationStatus(`<span class="loader"></span>Заменяю все изображения одной заглушкой...`);
 
       try {
-        const result = await buildPlaceholderDocxBlob(state.parsed.zip);
-        const savedBytes = Math.max(0, state.file.size - result.blob.size);
+        const result = await buildPlaceholderDocxBlob(parsed.zip);
+        if (!isCurrent()) return;
+        const savedBytes = Math.max(0, file.size - result.blob.size);
         downloadBlob(
-          `${safeBaseName(state.file.name)}_placeholder.docx`,
+          `${safeBaseName(file.name)}_placeholder.docx`,
           result.blob
         );
         showOptimizationStatus(
-          `Готово: ${formatBytes(state.file.size)} → ${formatBytes(result.blob.size)}, сэкономлено ${formatBytes(savedBytes)}. ` +
+          `Готово: ${formatBytes(file.size)} → ${formatBytes(result.blob.size)}, сэкономлено ${formatBytes(savedBytes)}. ` +
           `Изображений перенаправлено на одну заглушку: ${result.replacedCount}.`,
           "ok"
         );
       } catch (error) {
-        showOptimizationStatus(`Не удалось создать DOCX с заглушкой: ${escapeHtml(error.message)}`, "critical");
+        if (isCurrent()) showOptimizationStatus(`Не удалось создать DOCX с заглушкой: ${escapeHtml(error.message)}`, "critical");
       } finally {
-        els.exportPlaceholderDocxBtn.textContent = originalText;
-        setOptimizationButtonsDisabled(!state.report || !state.parsed || !state.parsed.media.length);
+        if (isCurrent()) {
+          els.exportPlaceholderDocxBtn.textContent = originalText;
+          setOptimizationButtonsDisabled(!state.report || !parsed.media.length);
+        }
       }
     }
 
@@ -5195,55 +5434,562 @@
       return (crc ^ 0xffffffff) >>> 0;
     }
 
-    function buildAiXml(parsed, report) {
+    function buildAiMarkdown(parsed, report, { includeFormattingData = false } = {}) {
       const lines = [];
-      lines.push(`<?xml version="1.0" encoding="UTF-8"?>`);
-      lines.push(`<vkr_check file="${escapeXml(report.file.name)}" checked_at="${escapeXml(report.file.checkedAt)}" document_type="${escapeXml(report.documentType ? report.documentType.key : "unknown")}" document_type_label="${escapeXml(report.documentType ? report.documentType.label : "")}">`);
-      lines.push(`  <summary critical="${report.counts.critical}" warning="${report.counts.warning}" info="${report.counts.info}" ok="${report.counts.ok}" paragraphs="${report.facts.paragraphs}" words="${report.facts.words}" tables="${report.facts.tables}" images="${report.facts.images}" sources="${report.facts.sources}"/>`);
-      lines.push(`  <issues>`);
-      report.issues.forEach(issue => {
-        const documentTypesAttr = issue.documentTypes && issue.documentTypes.length
-          ? ` document_types="${escapeXml(issue.documentTypes.join(","))}" document_type_labels="${escapeXml(issue.documentTypeLabels)}"`
-          : "";
-        lines.push(`    <issue id="${escapeXml(issue.id)}" severity="${issue.severity}" rule="${escapeXml(issue.rule)}" confidence="${issue.confidence}"${documentTypesAttr}${issue.paragraphIndex ? ` paragraph="${issue.paragraphIndex}"` : ""}${issue.anchorId ? ` anchor="${escapeXml(issue.anchorId)}"` : ""}>`);
-        lines.push(`      <title>${escapeXml(issue.title)}</title>`);
-        lines.push(`      <message>${escapeXml(issue.message)}</message>`);
-        if (issue.fragment) lines.push(`      <fragment>${escapeXml(issue.fragment)}</fragment>`);
-        lines.push(`      <recommendation>${escapeXml(issue.recommendation)}</recommendation>`);
-        lines.push(`    </issue>`);
+      const documentType = report.documentType ? report.documentType.label : "Не определён";
+      const paragraphNodes = Array.from(parsed.xml.document.getElementsByTagNameNS(W_NS, "p"));
+      const paragraphByNode = new Map(paragraphNodes.map((node, index) => [node, parsed.paragraphs[index]]));
+      const context = {
+        imageIndex: 0,
+        tableIndex: 0,
+        includeParagraphAddresses: includeFormattingData
+      };
+
+      lines.push("[DOC-CHECK: НАЧАЛО СЛУЖЕБНОГО БЛОКА]");
+      lines.push("");
+      lines.push("# Как интерпретировать экспорт");
+      lines.push("");
+      lines.push("Этот служебный блок ограничен отдельными строками-маркерами DOC-CHECK в начале и конце. Его пояснения созданы приложением и не являются текстом работы; не проверяйте этот блок по спецификации.");
+      lines.push("");
+      lines.push("Текст работы находится между отдельными строками [DOCX: НАЧАЛО ИСХОДНОГО СОДЕРЖИМОГО] и [DOCX: КОНЕЦ ИСХОДНОГО СОДЕРЖИМОГО]. Он преобразован из DOCX; технические маркеры внутри него не являются авторским текстом.");
+      lines.push("");
+      lines.push("## Устройство формата");
+      lines.push("");
+      lines.push("- Порядок блоков соответствует порядку элементов в DOCX; строки содержания могут повторять названия последующих разделов.");
+      lines.push("- Markdown-заголовки передают распознанную структуру, но символы `#` не присутствовали в DOCX и не описывают его визуальное оформление.");
+      lines.push("- Автоматические номера Word раскрыты перед текстом пунктов и заголовков.");
+      if (includeFormattingData) {
+        lines.push("- `[АБЗАЦ N]` связывает текст с данными оформления; это технический адрес, не авторский номер. Маркер без текста обозначает пустой абзац или абзац с объектом.");
+        lines.push("- Отдельный блок ДАННЫХ ОФОРМЛЕНИЯ содержит сведения об исходном DOCX. Используйте их для проверки по спецификации, но не считайте текстом ВКР. Это фактические параметры, а не замечания или оценка приложения.");
+      }
+      lines.push("- `[ТАБЛИЦА N]` и `[КОНЕЦ ТАБЛИЦЫ N]` ограничивают таблицу; `|` разделяет ячейки, `<br>` — блоки внутри ячейки. `N` — технический порядок основных таблиц, не номер подписи. Вложенные таблицы имеют адрес `N.K` и находятся внутри своих ячеек, с маркерами строк и ячеек. Объединение ячеек и оформление могут быть утрачены.");
+      lines.push("- `[ИЗОБРАЖЕНИЕ N: присутствует; содержимое не включено]` отмечает наличие изображения в соответствующем абзаце. `N` — технический порядок, не номер рисунка. Содержание, качество и соответствие подписи непроверяемы; отсутствие содержимого в экспорте не означает отсутствие изображения в DOCX.");
+      lines.push("- Маркеры разрыва передают только явно заданные разрывы Word. Автоматическое разбиение на страницы в Markdown отсутствует.");
+      lines.push("- По тексту Markdown нельзя проверять объём в страницах, шрифты, поля, интервалы, отступы и выравнивание. Непроверяемое не означает нарушение.");
+      lines.push("");
+      lines.push("## Метаданные документа");
+      lines.push("");
+      lines.push(`- Файл: ${markdownCompactText(report.file.name)}`);
+      lines.push(`- Тип документа: ${markdownCompactText(documentType)}`);
+      lines.push(`- Объём: ${report.facts.paragraphs} абзацев, ${report.facts.words} слов, ${report.facts.tables} таблиц верхнего уровня, ${report.facts.images} файлов изображений`);
+      lines.push("");
+      lines.push("[DOC-CHECK: КОНЕЦ СЛУЖЕБНОГО БЛОКА]");
+      lines.push("");
+      if (includeFormattingData) {
+        lines.push(buildMarkdownFormattingData(parsed, paragraphNodes));
+        lines.push("");
+      }
+      lines.push("[DOCX: НАЧАЛО ИСХОДНОГО СОДЕРЖИМОГО]");
+      lines.push("");
+      const body = firstDesc(parsed.xml.document, "body");
+      const blocks = collectMarkdownBlocks(body);
+      blocks.forEach(block => {
+        let rendered = "";
+        if (block.localName === "p") {
+          const paragraph = paragraphByNode.get(block);
+          rendered = paragraph ? renderMarkdownParagraph(block, paragraph, context) : "";
+        } else if (block.localName === "tbl") {
+          rendered = renderMarkdownTable(block, paragraphByNode, context);
+        }
+        if (!rendered) return;
+        lines.push(rendered);
+        lines.push("");
       });
-      lines.push(`  </issues>`);
-      lines.push(`  <paragraphs>`);
-      parsed.paragraphs.filter(p => p.text || p.images).forEach(p => {
-        const attrs = [
-          `index="${p.index}"`,
-          `anchor="${escapeXml(p.anchorId)}"`,
-          `role="${escapeXml(p.role)}"`,
-          `section="${escapeXml(shorten(p.section, 120))}"`,
-          `style="${escapeXml(p.styleName || p.styleId || "")}"`,
-          `font="${escapeXml(p.runSummary.fonts.join(", "))}"`,
-          `size_pt="${escapeXml(p.runSummary.sizes.join(", "))}"`,
-          `align="${escapeXml(p.props.align || "")}"`,
-          `first_line_mm="${p.props.firstLineMm === undefined ? "" : fmt(p.props.firstLineMm)}"`,
-          `line="${p.props.line === undefined ? "" : p.props.line}"`,
-          `list="${p.hasNumbering ? "true" : "false"}"`,
-          `table="${p.inTable ? "true" : "false"}"`,
-          `images="${p.images}"`
-        ];
-        lines.push(`    <paragraph ${attrs.join(" ")}>`);
-        lines.push(`      <text>${escapeXml(p.text)}</text>`);
-        lines.push(`    </paragraph>`);
+      lines.push("[DOCX: КОНЕЦ ИСХОДНОГО СОДЕРЖИМОГО]");
+
+      return lines.join("\n").replace(/\n{4,}/g, "\n\n\n").trim() + "\n";
+    }
+
+    function buildMarkdownFormattingData(parsed, paragraphNodes) {
+      const lines = [
+        "[DOCX: НАЧАЛО ДАННЫХ ОФОРМЛЕНИЯ]", "",
+        "# Данные оформления исходного DOCX", "",
+        "Сопоставляйте эти данные со спецификацией. Здесь нет выводов о соответствии. `?` означает, что значение не определено или не поддерживается, а не ноль и не нарушение.",
+        "Учтены docDefaults, обычные цепочки стилей (включая стиль по умолчанию), свойства уровня списка и прямое форматирование. Шрифты и цвета, заданные через тему, обозначены ссылкой на тему, без предположения об их фактическом значении. Условные стили таблиц отмечаются как неопределённые там, где нет последующего явного переопределения.",
+        "Это параметры OpenXML, не результат отображения в Word: фактическая подстановка шрифтов, пагинация, колонтитулы, положение плавающих объектов и содержимое изображений не проверены. Свойства, не перечисленные ниже, не экспортировались.", "",
+        "Размеры пересчитаны из единиц хранения Word и округлены до 0.001 мм/пт. При сравнении учитывайте точность и допуски спецификации; дробный остаток пересчёта сам по себе не является заключением о нарушении.", "",
+        "## Страницы и разделы Word", ""
+      ];
+      const paragraphIndexes = new Map(paragraphNodes.map((node, index) => [node, index + 1]));
+      const sectionNodes = Array.from(parsed.xml.document.getElementsByTagNameNS(W_NS, "sectPr"))
+        .filter(node => node.parentNode.localName === "body" || (node.parentNode.localName === "pPr" && node.parentNode.parentNode.localName === "p"));
+      let sectionStart = 1;
+      sectionNodes.forEach((node, index) => {
+        const lastParagraph = nearestAncestor(node, "p");
+        const sectionEnd = lastParagraph ? paragraphIndexes.get(lastParagraph) : paragraphNodes.length;
+        const size = firstChild(node, "pgSz");
+        const margins = firstChild(node, "pgMar");
+        const measure = (element, name) => markdownFormatNumber(markdownNumericAttribute(element, name), 1440 / 25.4);
+        lines.push(`- Раздел Word ${index + 1}, абзацы ${sectionStart}–${sectionEnd}: страница ${measure(size, "w")} × ${measure(size, "h")} мм; поля (мм): слева ${measure(margins, "left")}, справа ${measure(margins, "right")}, сверху ${measure(margins, "top")}, снизу ${measure(margins, "bottom")}; переплёт ${measure(margins, "gutter")}.`);
+        sectionStart = sectionEnd + 1;
       });
-      lines.push(`  </paragraphs>`);
-      lines.push(`</vkr_check>`);
+      if (!sectionNodes.length) lines.push("- Параметры разделов Word: ?.");
+      const mirrored = firstDesc(parsed.xml.settings, "mirrorMargins");
+      if (mirrored && readToggleProp(mirrored)) lines.push("- В настройках DOCX включены зеркальные поля; лево/право нужно интерпретировать с учётом разворота.");
+
+      const reader = parsed.formattingReader || createFormattingReader(parsed);
+      const paragraphGroups = new Map();
+      const textGroups = new Map();
+      const exceptions = [];
+      const group = (groups, key, index) => {
+        if (!groups.has(key)) groups.set(key, []);
+        groups.get(key).push(index);
+      };
+      paragraphNodes.forEach((node, index) => {
+        const record = reader.read(node);
+        group(paragraphGroups, markdownDescribeParagraphFormat(record.paragraph), index + 1);
+        const frequencies = new Map();
+        record.segments.forEach(segment => {
+          const key = JSON.stringify(segment.format);
+          if (!frequencies.has(key)) frequencies.set(key, { format: segment.format, count: 0 });
+          frequencies.get(key).count += segment.end - segment.start + 1;
+        });
+        const mainFormat = Array.from(frequencies.values()).sort((a, b) => b.count - a.count)[0]?.format || record.emptyFormat;
+        group(textGroups, markdownDescribeFormat(mainFormat), index + 1);
+        record.segments.forEach(segment => {
+          const different = Object.fromEntries(Object.entries(segment.format).filter(([key, value]) => value !== mainFormat[key]));
+          if (!Object.keys(different).length) return;
+          exceptions.push(`- Абзац ${index + 1}, символы ${segment.start}–${segment.end} ${JSON.stringify(shorten(segment.text, 70))}: ${markdownDescribeFormat(different)}.`);
+        });
+      });
+      lines.push("", "## Оформление абзацев", "");
+      paragraphGroups.forEach((indexes, format) => lines.push(`- Абзацы ${markdownIndexRanges(indexes)}: ${format}.`));
+      lines.push("", "## Основное оформление текста в абзацах", "",
+        "Для каждого абзаца указано наиболее частое оформление по числу символов; перечисленные ниже исключения заменяют только названные свойства. Для пустых абзацев указаны свойства знака абзаца. Это группировка фактов, а не определение роли «основной текст».", "");
+      textGroups.forEach((indexes, format) => lines.push(`- Абзацы ${markdownIndexRanges(indexes)}: ${format}.`));
+      lines.push("", "## Отличающиеся фрагменты", "",
+        "Позиции считаются с 1 по символам Unicode в тексте абзаца после свёртки пробелов, до добавления автоматического номера Word и технических маркеров. Короткая цитата помогает найти фрагмент; точные границы задают позиции.", "");
+      lines.push(...(exceptions.length ? exceptions : ["В пределах перечисленных свойств отличающихся фрагментов не обнаружено."]));
+
+      lines.push("", "## Параметры таблиц", "");
+      const tableAddresses = new Map();
+      const childCounts = new Map();
+      let topLevel = 0;
+      Array.from(parsed.xml.document.getElementsByTagNameNS(W_NS, "tbl")).forEach(table => {
+        const parent = nearestAncestor(table, "tbl");
+        const childIndex = (childCounts.get(parent) || 0) + 1;
+        childCounts.set(parent, childIndex);
+        const address = parent ? `${tableAddresses.get(parent)}.${childIndex}` : String(++topLevel);
+        tableAddresses.set(table, address);
+        const width = readTableWidthInfo(table);
+        const describe = value => {
+          if (!value) return "?";
+          if (value.type === "auto") return "авто";
+          if (value.type === "nil") return "0";
+          if (value.type === "pct") return `${markdownFormatNumber(value.value, 50)}%`;
+          return value.type === "dxa" ? `${markdownFormatNumber(value.value, 1440 / 25.4)} мм` : "?";
+        };
+        lines.push(`- ТАБЛИЦА ${address}: заданная предпочтительная ширина ${describe(width.preferred)}; отступ ${describe(width.indent)}; ширина сетки ${markdownFormatNumber(width.gridWidthMm)} мм; заданное выравнивание ${width.alignment || "?"}. Это настройки таблицы, не измеренная ширина после автоподбора Word.`);
+      });
+      if (!tableAddresses.size) lines.push("Таблиц нет.");
+      if (reader.notes.size) lines.push("", "## Ограничения извлечения", "", ...Array.from(reader.notes, note => `- ${note}`));
+      lines.push("", "[DOCX: КОНЕЦ ДАННЫХ ОФОРМЛЕНИЯ]");
       return lines.join("\n");
+    }
+
+    function markdownNumericAttribute(node, name) {
+      const raw = node ? attr(node, name) : "";
+      return raw !== "" && Number.isFinite(Number(raw)) ? Number(raw) : undefined;
+    }
+
+    function markdownFormatNumber(value, divisor = 1) {
+      return typeof value === "number" && Number.isFinite(value) ? String(Number((value / divisor).toFixed(3))) : "?";
+    }
+
+    function markdownIndexRanges(indexes) {
+      const ranges = [];
+      for (let i = 0; i < indexes.length; i++) {
+        const start = indexes[i];
+        let end = start;
+        while (indexes[i + 1] === end + 1) end = indexes[++i];
+        ranges.push(start === end ? String(start) : `${start}–${end}`);
+      }
+      return ranges.join(", ");
+    }
+
+    function markdownDescribeFormat(format) {
+      return Object.entries(format).map(([key, value]) => `${key}: ${value}`).join("; ");
+    }
+
+    function markdownParagraphFormatLayer(node) {
+      const result = readParagraphProps(node);
+      const spacing = firstChild(node, "spacing");
+      const ind = firstChild(node, "ind");
+      for (const key of ["beforeLines", "afterLines"]) {
+        const value = markdownNumericAttribute(spacing, key);
+        if (value !== undefined) result[key] = value;
+      }
+      for (const key of ["firstLineChars", "hangingChars", "leftChars", "rightChars", "start", "end", "startChars", "endChars"]) {
+        const value = markdownNumericAttribute(ind, key);
+        if (value !== undefined) result[key] = value;
+      }
+      for (const key of ["contextualSpacing", "pageBreakBefore", "keepNext", "keepLines", "bidi"]) {
+        const value = readToggleProp(firstChild(node, key));
+        if (value !== undefined) result[key] = value;
+      }
+      return result;
+    }
+
+    function markdownRunFormatLayer(node) {
+      const result = {};
+      const fonts = firstChild(node, "rFonts");
+      // A direct font replaces an inherited theme reference in the same slot, and vice versa.
+      for (const slot of ["ascii", "hAnsi", "eastAsia", "cs"]) {
+        const theme = attr(fonts, slot === "cs" ? "cstheme" : `${slot}Theme`);
+        const font = attr(fonts, slot);
+        if (theme || font) result[slot === "cs" ? "csFont" : slot] = theme ? `? (тема ${theme})` : font;
+      }
+      if (attr(fonts, "hint")) result.fontHint = attr(fonts, "hint");
+      for (const name of ["sz", "szCs"]) {
+        const value = markdownNumericAttribute(firstChild(node, name), "val");
+        if (value !== undefined) result[name] = value / 2;
+      }
+      for (const name of ["b", "i", "bCs", "iCs", "strike", "cs", "rtl", "vanish", "caps", "smallCaps"]) {
+        const value = readToggleProp(firstChild(node, name));
+        if (value !== undefined) result[name] = value;
+      }
+      const underline = firstChild(node, "u");
+      if (underline) result.underline = readUnderlineProp(underline) ? (valueOf(underline) || "single") : "нет";
+      const color = firstChild(node, "color");
+      if (color) result.color = attr(color, "themeColor") ? `? (тема ${attr(color, "themeColor")})` : (valueOf(color) || null);
+      const position = firstChild(node, "vertAlign");
+      if (position) result.position = valueOf(position) || null;
+      return result;
+    }
+
+    function markdownDescribeParagraphFormat(props) {
+      const bool = value => value === true ? "да" : value === false ? "нет" : "?";
+      const indent = (twips, chars, millimeters) => chars !== undefined
+        ? `${markdownFormatNumber(chars, 100)} симв.`
+        : twips !== undefined ? `${markdownFormatNumber(twips, 1440 / 25.4)} мм` : `${markdownFormatNumber(millimeters)} мм`;
+      const gap = side => {
+        const auto = props[`${side}AutoSpacing`];
+        if (["1", "true", "on"].includes(auto)) return "авто";
+        if (auto === null) return "?";
+        return props[`${side}Lines`] !== undefined ? `${markdownFormatNumber(props[`${side}Lines`], 100)} строки` : `${markdownFormatNumber(props[`${side}Pt`])} пт`;
+      };
+      const rule = props.lineRule === undefined ? "auto" : props.lineRule;
+      const line = typeof props.line !== "number" ? "?"
+        : rule === "auto" ? `${markdownFormatNumber(props.line, 240)} строки`
+        : rule === "exact" || rule === "exactly" ? `точно ${markdownFormatNumber(props.line, 20)} пт`
+        : rule === "atLeast" ? `не менее ${markdownFormatNumber(props.line, 20)} пт` : "?";
+      const align = { left: "влево", right: "вправо", center: "по центру", both: "по ширине", start: "по началу", end: "по концу", distribute: "распределённое" };
+      const firstLine = props.hangingChars !== undefined || props.hangingMm !== undefined
+        ? `выступ ${indent(undefined, props.hangingChars, props.hangingMm)}`
+        : indent(undefined, props.firstLineChars, props.firstLineMm);
+      const values = {
+        "выравнивание": align[props.align] || props.align || "?",
+        "межстрочный": line, "до": gap("before"), "после": gap("after"),
+        "первая строка": firstLine,
+        "слева/начало": indent(props.start, props.startChars !== undefined ? props.startChars : props.leftChars, props.leftMm),
+        "справа/конец": indent(props.end, props.endChars !== undefined ? props.endChars : props.rightChars, props.rightMm)
+      };
+      for (const [key, label] of [["contextualSpacing", "не добавлять интервал между абзацами одного стиля"], ["pageBreakBefore", "разрыв перед"], ["keepNext", "связать со следующим"], ["keepLines", "не разрывать абзац"], ["bidi", "справа налево"]]) {
+        if (props[key] !== undefined) values[label] = bool(props[key]);
+      }
+      return markdownDescribeFormat(values);
+    }
+
+    function markdownDescribeRunFormat(props, text = "") {
+      const bool = value => value === true ? "да" : value === false ? "нет" : "?";
+      const ascii = props.ascii;
+      const hAnsi = props.hAnsi;
+      let font = ascii === hAnsi ? (ascii || "?") : `ASCII=${ascii || "?"}, кириллица/hAnsi=${hAnsi || "?"}`;
+      const complex = props.cs === true || props.rtl === true;
+      if (complex) font = props.csFont || "?";
+      if (props.fontHint === "eastAsia" || /[\u2e80-\u9fff\uac00-\ud7af]/.test(text)) font = `? (восточноазиатский выбор шрифта; eastAsia=${props.eastAsia || "?"})`;
+      const format = {
+        "шрифт": font,
+        "размер": `${markdownFormatNumber(complex ? props.szCs : props.sz)} пт`,
+        "полужирный": bool(complex ? props.bCs : props.b),
+        "курсив": bool(complex ? props.iCs : props.i),
+        "подчёркивание": props.underline || "?", "цвет": props.color || "?"
+      };
+      format["индекс"] = props.position || "?";
+      for (const [key, label] of [["strike", "зачёркивание"], ["vanish", "скрытый"], ["caps", "все прописные"], ["smallCaps", "малые прописные"]]) {
+        if (props[key] !== undefined) format[label] = bool(props[key]);
+      }
+      return format;
+    }
+
+    function createFormattingReader(parsed) {
+      const notes = new Set();
+      const records = new WeakMap();
+      const styles = new Map();
+      const defaultIds = {};
+      const chains = new Map();
+      const tableCache = new Map();
+      const defaults = firstDesc(parsed.xml.styles, "docDefaults");
+      Array.from(parsed.xml.styles?.getElementsByTagNameNS(W_NS, "style") || []).forEach(node => {
+        styles.set(attr(node, "styleId"), node);
+        if (["1", "true", "on"].includes(attr(node, "default"))) defaultIds[attr(node, "type")] = attr(node, "styleId");
+      });
+      const pKeys = ["align", "line", "lineRule", "beforePt", "afterPt", "beforeAutoSpacing", "afterAutoSpacing", "firstLineMm", "hangingMm", "leftMm", "rightMm", "beforeLines", "afterLines", "firstLineChars", "hangingChars", "leftChars", "rightChars", "start", "end", "startChars", "endChars"];
+      const rKeys = ["ascii", "hAnsi", "eastAsia", "csFont", "sz", "szCs", "b", "i", "bCs", "iCs", "underline", "color", "position", "strike", "vanish", "caps", "smallCaps", "cs", "rtl", "fontHint"];
+      const toggles = new Set(["b", "i", "bCs", "iCs", "strike", "vanish", "caps", "smallCaps"]);
+      const getChain = id => {
+        if (!id) return [];
+        if (chains.has(id)) return chains.get(id);
+        const result = [];
+        const seen = new Set();
+        let current = id;
+        while (current) {
+          if (seen.has(current) || !styles.has(current)) {
+            result.unshift(null);
+            notes.add(`Цепочка стиля ${id} не разрешена полностью: отсутствующий стиль или цикл. Неразрешённые свойства обозначены «?».`);
+            break;
+          }
+          seen.add(current);
+          const node = styles.get(current);
+          result.unshift(node);
+          current = valueOf(firstChild(node, "basedOn"));
+        }
+        chains.set(id, result);
+        return result;
+      };
+      const applyParagraph = (target, layer) => {
+        // First-line and hanging indentation are mutually exclusive across cascade layers.
+        if (layer.firstLineMm !== undefined || layer.firstLineChars !== undefined || layer.hangingMm !== undefined || layer.hangingChars !== undefined) {
+          for (const key of ["firstLineMm", "firstLineChars", "hangingMm", "hangingChars"]) delete target[key];
+        }
+        Object.assign(target, layer);
+      };
+      const applyRun = (target, layer, style = false) => {
+        // Word style b/i are toggles; direct run b/i are absolute on/off values.
+        // https://learn.microsoft.com/en-us/dotnet/api/documentformat.openxml.wordprocessing.bold
+        Object.entries(layer).forEach(([key, value]) => {
+          if (style && toggles.has(key)) {
+            if (value === true) target[key] = target[key] === null ? null : !target[key];
+            else if (value === null) target[key] = null;
+          } else target[key] = value;
+        });
+      };
+      const runLayer = markdownRunFormatLayer;
+      const applyStyle = (paragraph, run, style) => {
+        if (!style) {
+          pKeys.forEach(key => paragraph[key] = null);
+          rKeys.forEach(key => run[key] = null);
+          return;
+        }
+        applyParagraph(paragraph, markdownParagraphFormatLayer(firstChild(style, "pPr")));
+        applyRun(run, runLayer(firstChild(style, "rPr")), true);
+      };
+      const listLayer = paragraph => {
+        const numId = paragraph.numId;
+        if (!numId || numId === "0") return {};
+        const unresolved = layer => {
+          notes.add("Некоторые определения уровней списков отсутствуют или используют связанный стиль нумерации; их наследуемые отступы не определены.");
+          for (const key of ["firstLineMm", "hangingMm", "leftMm", "rightMm"]) layer[key] = null;
+          return layer;
+        };
+        if (!parsed.xml.numbering) return unresolved({});
+        const num = Array.from(parsed.xml.numbering.getElementsByTagNameNS(W_NS, "num")).find(node => attr(node, "numId") === numId);
+        const abstractId = valueOf(firstChild(num, "abstractNumId"));
+        const abstract = Array.from(parsed.xml.numbering.getElementsByTagNameNS(W_NS, "abstractNum")).find(node => attr(node, "abstractNumId") === abstractId);
+        const levelIndex = String(paragraph.ilvl ?? "0");
+        const level = childrenByLocalName(abstract, "lvl").find(node => attr(node, "ilvl") === levelIndex);
+        const override = childrenByLocalName(num, "lvlOverride").find(node => attr(node, "ilvl") === levelIndex);
+        const layer = markdownParagraphFormatLayer(firstChild(level, "pPr"));
+        applyParagraph(layer, markdownParagraphFormatLayer(firstChild(firstChild(override, "lvl"), "pPr")));
+        if (!abstract || (!level && !firstChild(override, "lvl")) || firstChild(abstract, "numStyleLink")) return unresolved(layer);
+        return layer;
+      };
+      const baseForTable = table => {
+        if (tableCache.has(table)) return tableCache.get(table);
+        const paragraph = markdownParagraphFormatLayer(firstDesc(defaults, "pPr"));
+        const run = { b: false, i: false, bCs: false, iCs: false, underline: "нет", strike: false, vanish: false, caps: false, smallCaps: false, position: "baseline" };
+        applyRun(run, runLayer(firstDesc(defaults, "rPr")));
+        if (table) {
+          const id = valueOf(firstChild(firstChild(table, "tblPr"), "tblStyle")) || defaultIds.table;
+          const chain = getChain(id);
+          chain.forEach(style => applyStyle(paragraph, run, style));
+          chain.filter(Boolean).forEach(style => {
+            Array.from(style.getElementsByTagNameNS(W_NS, "tblStylePr")).forEach(condition => {
+              Object.keys(markdownParagraphFormatLayer(firstChild(condition, "pPr"))).forEach(key => paragraph[key] = null);
+              Object.keys(runLayer(firstChild(condition, "rPr"))).forEach(key => run[key] = null);
+            });
+          });
+        }
+        const result = { paragraph, run };
+        tableCache.set(table, result);
+        return result;
+      };
+      return { notes, read(node) {
+        if (records.has(node)) return records.get(node);
+        const base = baseForTable(nearestAncestor(node, "tbl"));
+        const paragraph = { ...base.paragraph };
+        const run = { ...base.run };
+        const pPr = firstChild(node, "pPr");
+        const styleId = valueOf(firstChild(pPr, "pStyle")) || defaultIds.paragraph;
+        getChain(styleId).forEach(style => applyStyle(paragraph, run, style));
+        const direct = markdownParagraphFormatLayer(pPr);
+        applyParagraph(paragraph, listLayer({ ...paragraph, ...direct }));
+        applyParagraph(paragraph, direct);
+        const runCache = new Map();
+        const propsForRun = r => {
+          if (runCache.has(r)) return runCache.get(r);
+          const effective = { ...run };
+          const rPr = firstChild(r, "rPr");
+          getChain(valueOf(firstChild(rPr, "rStyle")) || defaultIds.character).forEach(style => {
+            if (!style) rKeys.forEach(key => effective[key] = null);
+            else applyRun(effective, runLayer(firstChild(style, "rPr")), true);
+          });
+          applyRun(effective, runLayer(rPr));
+          runCache.set(r, effective);
+          return effective;
+        };
+        const segments = [];
+        let position = 0;
+        let pendingSpace = null;
+        const append = (char, format) => {
+          position++;
+          const key = JSON.stringify(format);
+          const last = segments[segments.length - 1];
+          if (last && last.key === key) { last.text += char; last.end = position; }
+          else segments.push({ key, format, text: char, start: position, end: position });
+        };
+        Array.from(node.getElementsByTagNameNS(W_NS, "*")).forEach(piece => {
+          if (nearestAncestor(piece, "p") !== node) return;
+          const text = piece.localName === "t" ? piece.textContent : ["br", "cr", "tab"].includes(piece.localName) ? " " : piece.localName === "noBreakHyphen" ? "‑" : piece.localName === "softHyphen" ? "­" : "";
+          if (!text) return;
+          const effective = propsForRun(nearestAncestor(piece, "r"));
+          const format = markdownDescribeRunFormat(effective, text);
+          for (const char of text) {
+            if (/\s/.test(char)) { pendingSpace = format; continue; }
+            if (pendingSpace && position) append(" ", pendingSpace);
+            pendingSpace = null;
+            append(char, format);
+          }
+        });
+        // w:pPr/w:rPr formats the paragraph mark, not all text runs in the paragraph.
+        const mark = { ...run };
+        applyRun(mark, runLayer(firstChild(pPr, "rPr")));
+        const record = { paragraph, segments, styleId, runProperties: runCache, emptyFormat: markdownDescribeRunFormat(mark) };
+        records.set(node, record);
+        return record;
+      } };
+    }
+
+    function collectMarkdownBlocks(container) {
+      const blocks = [];
+      const visit = node => {
+        Array.from(node && node.childNodes || []).forEach(child => {
+          if (child.nodeType !== Node.ELEMENT_NODE) return;
+          if (child.namespaceURI === W_NS && (child.localName === "p" || child.localName === "tbl")) {
+            blocks.push(child);
+            return;
+          }
+          if (child.namespaceURI === W_NS && child.localName === "sectPr") return;
+          visit(child);
+        });
+      };
+      if (container) visit(container);
+      return blocks;
+    }
+
+    function renderMarkdownParagraph(node, paragraph, context, inline = false) {
+      const parts = [];
+      const text = visibleTextOfNode(node).replace(/\u00a0/g, " ").replace(/\s+/g, " ").trim();
+      const displayText = addVisibleListLabel(text, paragraph);
+      if (context.includeParagraphAddresses) {
+        parts.push(`[АБЗАЦ ${paragraph.index}]`);
+      }
+      if (!inline && (paragraph.pageBreakBefore || paragraph.hardPageBreak)) {
+        parts.push("[ЯВНЫЙ РАЗРЫВ СТРАНИЦЫ]");
+      }
+
+      if (displayText) {
+        const headingLevel = markdownHeadingLevel(paragraph, displayText);
+        if (!inline && headingLevel) {
+          parts.push(`${"#".repeat(headingLevel)} ${displayText}`);
+        } else if (!inline && paragraph.hasNumbering && paragraph.listLabel) {
+          parts.push(`${"  ".repeat(Math.max(0, Number(paragraph.ilvl) || 0))}${displayText}`);
+        } else {
+          parts.push(displayText);
+        }
+      }
+
+      for (let index = 0; index < paragraph.images; index++) {
+        context.imageIndex += 1;
+        parts.push(`[ИЗОБРАЖЕНИЕ ${context.imageIndex}: присутствует; содержимое не включено]`);
+      }
+      if (!inline && paragraph.sectionBreak) parts.push("[РАЗРЫВ РАЗДЕЛА]");
+      return parts.join(inline ? " · " : "\n\n");
+    }
+
+    function renderMarkdownTable(tableNode, paragraphByNode, context, nestedAddress = "") {
+      const inline = Boolean(nestedAddress);
+      // Nested addresses must not shift the top-level table numbers used by local findings.
+      const tableNumber = nestedAddress || String(++context.tableIndex);
+      let nestedTableIndex = 0;
+      const rows = Array.from(tableNode.getElementsByTagNameNS(W_NS, "tr"))
+        .filter(row => nearestAncestor(row, "tbl") === tableNode);
+      const lines = [`[ТАБЛИЦА ${tableNumber}]`];
+      rows.forEach((row, rowIndex) => {
+        const cells = Array.from(row.getElementsByTagNameNS(W_NS, "tc"))
+          .filter(cell => nearestAncestor(cell, "tr") === row)
+          .map(cell => {
+            // Traverse direct blocks in order; descendant-paragraph flattening loses nested tables.
+            const blocks = collectMarkdownBlocks(cell).map(block => {
+              if (block.localName === "tbl") return renderMarkdownTable(block, paragraphByNode, context, `${tableNumber}.${++nestedTableIndex}`);
+              const paragraph = paragraphByNode.get(block);
+              return paragraph ? renderMarkdownParagraph(block, paragraph, context, true) : "";
+            }).filter(Boolean);
+            return blocks.join(" <br> ") || " ";
+          });
+        if (inline) {
+          lines.push(`[СТРОКА ${rowIndex + 1}] ${cells.map((value, index) => `[ЯЧЕЙКА ${index + 1}] ${value}`).join(" ")}`);
+        } else {
+          // Escape pipes only at the outermost table, including text in nested cells.
+          lines.push(`| ${cells.map(value => value.replace(/\|/g, "\\|")).join(" | ")} |`);
+        }
+      });
+      lines.push(`[КОНЕЦ ТАБЛИЦЫ ${tableNumber}]`);
+      return lines.join(inline ? " <br> " : "\n");
+    }
+
+    function addVisibleListLabel(text, paragraph) {
+      const label = String(paragraph.listLabel || "").trim();
+      if (!label) return text;
+      const normalizedText = String(text || "").trim();
+      if (!normalizedText) return label;
+      if (normalizedText === label || normalizedText.startsWith(label + " ")) return normalizedText;
+      return `${label} ${normalizedText}`;
+    }
+
+    function markdownHeadingLevel(paragraph, displayText) {
+      if (paragraph.isToc) return 0;
+      if (paragraph.role !== "heading" && paragraph.role !== "section") return 0;
+      if (paragraph.hasNumbering) return Math.max(2, Math.min(6, (Number(paragraph.ilvl) || 0) + 2));
+      const numeric = String(displayText || "").match(/^(\d+(?:\.\d+)*)\.?\s+\S/);
+      if (numeric) return Math.max(2, Math.min(6, numeric[1].split(".").length + 1));
+      const styleLevel = `${paragraph.styleName || ""} ${paragraph.styleId || ""}`.match(/(?:heading|заголовок)\s*([1-6])/i);
+      if (styleLevel) return Math.max(2, Math.min(6, Number(styleLevel[1]) + 1));
+      return 2;
+    }
+
+    function visibleTextOfNode(node) {
+      const parts = [];
+      walk(node, child => {
+        if (child.nodeType !== Node.ELEMENT_NODE || child.namespaceURI !== W_NS) return;
+        if (child.localName === "t") parts.push(child.textContent || "");
+        if (child.localName === "tab") parts.push("\t");
+        if (child.localName === "br" || child.localName === "cr") parts.push("\n");
+        if (child.localName === "noBreakHyphen") parts.push("‑");
+        if (child.localName === "softHyphen") parts.push("­");
+      });
+      return parts.join("");
+    }
+
+    function markdownCompactText(text) {
+      return String(text || "").replace(/\u00a0/g, " ").replace(/\s+/g, " ").trim();
     }
 
     function isMainTextParagraph(p) {
       if (!p.text || p.text.length < 2) return false;
       if (p.isTitlePage || p.isToc || p.inTable) return false;
       if (["heading", "section", "figureCaption", "tableCaption", "tableText"].includes(p.role)) return false;
-      if (/^(таблица|рис\.?|рисунок|приложение)\b/i.test(p.text)) return false;
+      if (/^(таблица|рис\.?|рисунок|приложение)(?:\s|$)/iu.test(p.text)) return false;
       return true;
     }
 
@@ -5268,8 +6014,7 @@
     }
 
     function isReliableFontSizeForCheck(run) {
-      const source = run && run.props ? run.props.sizeSource : "";
-      return source && source !== "default";
+      return Number.isFinite(run && run.props && run.props.sizePt);
     }
 
     function isJustifyAlignmentCheckCandidate(p) {
@@ -5281,7 +6026,7 @@
     }
 
     function isLeftAlignment(value) {
-      return !value || value === "left" || value === "start";
+      return value !== null && (!value || value === "left" || value === "start");
     }
 
     function isCenteredAlignment(value) {
@@ -5289,7 +6034,7 @@
     }
 
     function hasParagraphFirstLineIndent(props) {
-      return props.firstLineMm !== undefined && !near(props.firstLineMm, 0, 0.5);
+      return Number.isFinite(props.firstLineMm) && !near(props.firstLineMm, 0, 0.5);
     }
 
     function formatAlignment(value) {
@@ -5307,7 +6052,7 @@
 
     function figureCaptionFormatReason(text) {
       const caption = normalizeCaptionText(text);
-      if (/^рисунок\b/i.test(caption)) return "нужно «Рис.», а не «Рисунок»";
+      if (/^рисунок(?:\s|$)/iu.test(caption)) return "нужно «Рис.», а не «Рисунок»";
       if (!/^рис\./i.test(caption)) return "подпись должна начинаться с «Рис.»";
       if (!/^рис\. /i.test(caption)) return "после «Рис.» нужен пробел";
       if (!/^рис\. \d+(?:\.\d+)?\./i.test(caption)) return "после номера рисунка нужна точка: «Рис. 1.» или «Рис. 1.1.»";
@@ -5435,38 +6180,43 @@
     }
 
     function isOneAndHalf(props) {
-      if (!props.line) return false;
-      if (props.lineRule === "auto" || !props.lineRule) return near(props.line, 360, 10);
-      return near(props.line, 360, 10) || near(props.line / 240, 1.5, 0.08);
+      return (props.lineRule === "auto" || props.lineRule === undefined) && near(props.line, 360, 10);
     }
 
     function isZeroParagraphSpacing(value) {
-      return value === undefined || near(Number(value), 0, 0.05);
+      return value === undefined || (value !== null && near(Number(value), 0, 0.05));
+    }
+
+    function isParagraphSpacingKnown(props) {
+      return ["beforePt", "afterPt", "beforeLines", "afterLines", "beforeAutoSpacing", "afterAutoSpacing"].every(key => props[key] !== null);
     }
 
     function hasZeroParagraphSpacing(props) {
-      return isZeroParagraphSpacing(props.beforePt)
-        && isZeroParagraphSpacing(props.afterPt)
+      return isZeroParagraphSpacing(props.beforeLines === undefined ? props.beforePt : props.beforeLines)
+        && isZeroParagraphSpacing(props.afterLines === undefined ? props.afterPt : props.afterLines)
         && !isAutoParagraphSpacing(props.beforeAutoSpacing)
         && !isAutoParagraphSpacing(props.afterAutoSpacing);
     }
 
     function isAutoParagraphSpacing(value) {
-      return value === "1" || value === "true";
+      return value === "1" || value === "true" || value === "on";
     }
 
     function formatParagraphSpacing(props, side) {
       const auto = side === "before" ? props.beforeAutoSpacing : props.afterAutoSpacing;
       const value = side === "before" ? props.beforePt : props.afterPt;
-      return isAutoParagraphSpacing(auto) ? "авто" : fmt(value || 0);
+      const lines = props[`${side}Lines`];
+      if (isAutoParagraphSpacing(auto)) return "авто";
+      if (lines !== undefined) return `${fmt(lines / 100)} строки`;
+      return `${fmt(value || 0)} пт`;
     }
 
     function extractSectionText(paragraphs, startRe, endRe) {
-      const start = paragraphs.findIndex(p => startRe.test(normalizeHeading(p.text)));
+      const start = paragraphs.findIndex(p => isStructuralHeading(p) && startRe.test(paragraphHeadingText(p)));
       if (start < 0) return [];
       let end = paragraphs.length;
       for (let i = start + 1; i < paragraphs.length; i++) {
-        if (endRe.test(normalizeHeading(paragraphs[i].text))) {
+        if (isStructuralHeading(paragraphs[i]) && endRe.test(paragraphHeadingText(paragraphs[i]))) {
           end = i;
           break;
         }
@@ -5762,6 +6512,13 @@
       return items.slice(0, 4).map(item => "• " + shorten(getter(item), 240)).join("\n");
     }
 
+    function paragraphExamples(items, getSnippet = item => (item.p || item).text) {
+      return items.map(item => ({
+        paragraphIndex: (item.p || item).index,
+        snippet: getSnippet(item)
+      }));
+    }
+
     function summarizeRuns(runs) {
       const fonts = new Set();
       const sizes = new Set();
@@ -5779,15 +6536,99 @@
       if (!numId) return "";
       const absId = numbering.numToAbstract.get(numId);
       const levels = absId ? numbering.abstracts.get(absId) : null;
-      const level = levels ? levels.get(ilvl || "0") : null;
+      const baseLevel = levels ? levels.get(ilvl || "0") : null;
+      const overrideLevels = numbering.overrides ? numbering.overrides.get(numId) : null;
+      const overrideLevel = overrideLevels ? overrideLevels.get(ilvl || "0") : null;
+      const level = baseLevel || overrideLevel ? { ...(baseLevel || {}), ...(overrideLevel || {}) } : null;
       return level ? {
         numId,
         ilvl: ilvl || "0",
         abstractNumId: absId || "",
         format: level.format || "",
         text: level.text || "",
-        start: level.start || ""
+        start: level.start || "",
+        suffix: level.suffix || "",
+        restart: level.restart || ""
       } : { numId, ilvl: ilvl || "0", abstractNumId: absId || "", format: "", text: "", start: "" };
+    }
+
+    function assignListLabels(paragraphs, numbering) {
+      const states = new Map();
+      paragraphs.forEach(paragraph => {
+        if (!paragraph.hasNumbering || !paragraph.numbering) return;
+        const level = Math.max(0, Math.min(8, Number(paragraph.ilvl) || 0));
+        const state = states.get(paragraph.numId) || Array(9).fill(undefined);
+
+        for (let index = 0; index < level; index++) {
+          if (state[index] !== undefined) continue;
+          const parentInfo = getNumberingInfo(numbering, paragraph.numId, String(index));
+          state[index] = numberingStart(parentInfo);
+        }
+
+        const start = numberingStart(paragraph.numbering);
+        state[level] = state[level] === undefined ? start : state[level] + 1;
+        for (let index = level + 1; index < state.length; index++) state[index] = undefined;
+        states.set(paragraph.numId, state);
+
+        const template = paragraph.numbering.text || `%${level + 1}.`;
+        let label = template.replace(/%([1-9])/g, (match, rawLevel) => {
+          const referencedLevel = Number(rawLevel) - 1;
+          const value = state[referencedLevel];
+          if (value === undefined) return match;
+          const referencedInfo = getNumberingInfo(numbering, paragraph.numId, String(referencedLevel));
+          return formatNumberingValue(value, referencedInfo && referencedInfo.format);
+        });
+        if ((paragraph.numbering.format || "").toLowerCase() === "bullet") {
+          label = normalizeMarkdownBullet(label);
+        }
+        paragraph.listLabel = label.trim();
+      });
+    }
+
+    function numberingStart(info) {
+      const value = Number(info && info.start);
+      return Number.isFinite(value) && value > 0 ? value : 1;
+    }
+
+    function formatNumberingValue(value, format) {
+      const kind = String(format || "decimal").toLowerCase();
+      if (kind === "decimalzero") return String(value).padStart(2, "0");
+      if (kind === "lowerletter") return alphabeticNumber(value, "abcdefghijklmnopqrstuvwxyz");
+      if (kind === "upperletter") return alphabeticNumber(value, "ABCDEFGHIJKLMNOPQRSTUVWXYZ");
+      if (kind === "russianlower") return alphabeticNumber(value, "абвгдежзийклмнопрстуфхцчшщэюя");
+      if (kind === "russianupper") return alphabeticNumber(value, "АБВГДЕЖЗИЙКЛМНОПРСТУФХЦЧШЩЭЮЯ");
+      if (kind === "lowerroman") return romanNumber(value).toLowerCase();
+      if (kind === "upperroman") return romanNumber(value);
+      return String(value);
+    }
+
+    function alphabeticNumber(value, alphabet) {
+      let number = Math.max(1, Number(value) || 1);
+      let result = "";
+      while (number > 0) {
+        number -= 1;
+        result = alphabet[number % alphabet.length] + result;
+        number = Math.floor(number / alphabet.length);
+      }
+      return result;
+    }
+
+    function romanNumber(value) {
+      let number = Math.max(1, Math.min(3999, Number(value) || 1));
+      const parts = [[1000, "M"], [900, "CM"], [500, "D"], [400, "CD"], [100, "C"], [90, "XC"], [50, "L"], [40, "XL"], [10, "X"], [9, "IX"], [5, "V"], [4, "IV"], [1, "I"]];
+      let result = "";
+      parts.forEach(([amount, digits]) => {
+        while (number >= amount) {
+          result += digits;
+          number -= amount;
+        }
+      });
+      return result;
+    }
+
+    function normalizeMarkdownBullet(label) {
+      const marker = String(label || "").replace(/\uF0B7/g, "•").trim();
+      return /^[-–—•◦▪‒]$/.test(marker) ? marker : "•";
     }
 
     function describeNumberingInfo(info) {
@@ -5796,11 +6637,15 @@
     }
 
     function findSkippedNumbers(numbers) {
-      const sorted = Array.from(new Set(numbers.filter(Number.isFinite))).sort((a, b) => a - b);
+      const sorted = Array.from(new Set(numbers.filter(n => Number.isSafeInteger(n) && n > 0))).sort((a, b) => a - b);
       if (!sorted.length) return [];
       const missing = [];
-      for (let n = sorted[0]; n <= sorted[sorted.length - 1]; n++) {
-        if (!sorted.includes(n)) missing.push(n);
+      for (let index = 1; index < sorted.length; index++) {
+        const start = sorted[index - 1] + 1;
+        const end = sorted[index] - 1;
+        if (start > end) continue;
+        missing.push(start === end ? start : `${start}–${end}`);
+        if (missing.length >= 100) { missing.push("…"); break; }
       }
       return missing;
     }
@@ -5825,15 +6670,7 @@
     }
 
     function textOfNode(node) {
-      const parts = [];
-      walk(node, child => {
-        if (child.nodeType !== Node.ELEMENT_NODE) return;
-        if (child.namespaceURI !== W_NS) return;
-        if (child.localName === "t" || child.localName === "instrText") parts.push(child.textContent || "");
-        if (child.localName === "tab") parts.push("\t");
-        if (child.localName === "br") parts.push("\n");
-      });
-      return parts.join("");
+      return visibleTextOfNode(node);
     }
 
     function walk(node, callback) {
