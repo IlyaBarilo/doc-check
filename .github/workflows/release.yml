@@ -1,0 +1,119 @@
+name: Build doc-check release
+
+on:
+  push:
+    branches: [main]
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Версия для пробной сборки ZIP
+        required: true
+        default: test-build
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      BUILD_TAG: ${{ github.event.release.tag_name || inputs.tag }}
+    outputs:
+      pages_artifact: ${{ format('github-pages-{0}', github.run_attempt) }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          cache: npm
+
+      - name: Prepare HTML
+        run: |
+          mkdir -p _site
+          cp -R doc-check.html README.md CHANGELOG.md LICENSE .nojekyll docs specs _site/
+          if [[ -n "$BUILD_TAG" ]]; then
+            node scripts/stamp-html.mjs _site/doc-check.html "$BUILD_TAG"
+          fi
+          cp _site/doc-check.html _site/index.html
+
+      - name: Test built HTML
+        env:
+          DOC_CHECK_HTML: _site/doc-check.html
+        run: |
+          npm ci
+          npm test
+
+      - name: Package offline downloads
+        if: github.event_name != 'push'
+        run: python3 scripts/package-release.py _site dist "$BUILD_TAG"
+
+      - name: Save verified downloads
+        if: github.event_name != 'push'
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-files
+          path: dist/
+          if-no-files-found: error
+          overwrite: true
+
+      - name: Save verified site
+        if: github.event_name == 'release' && !github.event.release.prerelease
+        uses: actions/upload-pages-artifact@v5
+        with:
+          name: github-pages-${{ github.run_attempt }}
+          path: _site
+
+  attach:
+    if: github.event_name == 'release'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-files
+          path: dist
+      - name: Attach downloads to the published release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: gh release upload --repo "$GITHUB_REPOSITORY" --clobber -- "$RELEASE_TAG" dist/*
+
+  deploy:
+    if: github.event_name == 'release' && !github.event.release.prerelease
+    needs: [build, attach]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    concurrency:
+      group: pages
+      cancel-in-progress: false
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Check which release is marked latest
+        id: latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          release_id=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.id')
+          echo "id=$release_id" >> "$GITHUB_OUTPUT"
+
+      - name: Configure Pages
+        if: steps.latest.outputs.id == github.event.release.id
+        uses: actions/configure-pages@v6
+      - name: Deploy latest release to Pages
+        if: steps.latest.outputs.id == github.event.release.id
+        id: deployment
+        uses: actions/deploy-pages@v5
+        with:
+          artifact_name: ${{ needs.build.outputs.pages_artifact }}

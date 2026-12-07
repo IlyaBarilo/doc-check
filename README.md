@@ -2,23 +2,22 @@
 
 Локальная самопроверка оформления DOCX-документов по структуре OpenXML.
 
-Проект предназначен для предварительной проверки учебных письменных работ перед отправкой преподавателю. Проверка помогает найти типовые формальные проблемы: структуру документа, оформление, ссылки, рисунки, таблицы, список источников и отдельные текстовые признаки.
-
 ## Открыть проверку
 
-Приложение доступно по адресу:
+<p align="center">
+  <a href="https://ilyabarilo.github.io/doc-check/"><img src="https://img.shields.io/badge/DOCX-%D0%97%D0%B0%D0%BF%D1%83%D1%81%D1%82%D0%B8%D1%82%D1%8C%20%D0%BF%D1%80%D0%BE%D0%B2%D0%B5%D1%80%D0%BA%D1%83-2ea44f?style=for-the-badge" alt="Запустить проверку DOCX"></a>
+</p>
+<p align="center">
+  <a href="https://github.com/IlyaBarilo/doc-check/releases/latest"><img src="https://img.shields.io/github/v/release/IlyaBarilo/doc-check?display_name=tag&amp;label=%D0%A0%D0%B5%D0%BB%D0%B8%D0%B7&amp;color=blue&amp;style=for-the-badge" alt="Последний стабильный релиз"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/%D0%9B%D0%B8%D1%86%D0%B5%D0%BD%D0%B7%D0%B8%D1%8F-MIT-blue?style=for-the-badge" alt="Лицензия MIT"></a>
+  <a href="https://github.com/IlyaBarilo/doc-check/actions/workflows/release.yml"><img src="https://img.shields.io/github/actions/workflow/status/IlyaBarilo/doc-check/release.yml?event=release&amp;label=%D0%A1%D0%B1%D0%BE%D1%80%D0%BA%D0%B0%20%D1%80%D0%B5%D0%BB%D0%B8%D0%B7%D0%B0&amp;style=for-the-badge" alt="Статус сборки релиза"></a>
+</p>
 
-```text
-https://ilyabarilo.github.io/doc-check/
-```
+[Открыть в браузере](https://ilyabarilo.github.io/doc-check/doc-check.html) · [Скачать полный ZIP](https://github.com/IlyaBarilo/doc-check/releases/latest/download/doc-check-latest.zip) · [Скачать обновление](https://github.com/IlyaBarilo/doc-check/releases/latest/download/doc-check-latest-update.zip) · [Студентам](docs/usage-for-students.md) · [Преподавателям](docs/usage-for-teachers.md)
 
-Прямая ссылка на файл приложения:
+Для первого запуска без интернета распакуйте полный ZIP и откройте `doc-check.html` в браузере. В архиве также есть инструкции и спецификации. Чтобы обновить уже скачанную программу, замените `doc-check.html` файлом из архива обновления. Исходники текущей ветки доступны в [архиве main](https://github.com/IlyaBarilo/doc-check/archive/refs/heads/main.zip).
 
-```text
-https://ilyabarilo.github.io/doc-check/doc-check.html
-```
-
-Для локального использования можно скачать `doc-check.html` из репозитория и открыть его в браузере.
+Проект предназначен для предварительной проверки учебных письменных работ перед отправкой преподавателю. Проверка помогает найти типовые формальные проблемы: структуру документа, оформление, ссылки, рисунки, таблицы, список источников и отдельные текстовые признаки.
 
 ## Важно о конфиденциальности
 
@@ -87,4 +86,12 @@ $env:DOC_CHECK_FIXTURES = 'E:\AI-vibecoding\vkr_check\dev\check'
 npm test
 ```
 
-GitHub Pages публикуется только после успешного выполнения тестов.
+## Выпуск версии
+
+1. В [Releases → Draft a new release](https://github.com/IlyaBarilo/doc-check/releases/new) выберите тег или создайте новый, например `v0.31`, с целевой веткой `main`.
+2. Заполните название и описание. Для основной версии выберите **Set as latest release**, для предварительной — **This is a pre-release**. Нажмите **Publish release**.
+3. Дождитесь [сборки релиза](https://github.com/IlyaBarilo/doc-check/actions/workflows/release.yml). После тестов в **Assets** появятся полный ZIP, ZIP обновления и их контрольные суммы SHA-256. У каждого ZIP есть имя с тегом и копия с постоянным именем для ссылок выше. В шапке HTML указаны версия из тега и дата сборки по Москве.
+
+GitHub Pages публикует ту же проверенную программу для стабильного релиза с пометкой **Latest**. Для этого в **Settings → Pages → Source** выберите **GitHub Actions**, а в **Settings → Environments → github-pages** разрешите релизные теги (тип **Tag**, шаблон `v*` для тегов вида `v0.31`).
+
+Отправка коммита в `main` запускает тесты. Для пробной сборки выберите **Actions → Build doc-check release → Run workflow**, укажите версию и скачайте `release-files` из раздела **Artifacts** этого запуска.
