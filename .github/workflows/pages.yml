@@ -4,6 +4,8 @@ on:
   push:
     branches:
       - main
+  release:
+    types: [published]
   workflow_dispatch:
 
 permissions:
@@ -24,6 +26,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
 
       - name: Setup Node for regression tests
         uses: actions/setup-node@v4
@@ -31,16 +35,27 @@ jobs:
           node-version: '24'
           cache: npm
 
-      - name: Test DOCX checker
-        run: |
-          npm ci
-          npm test
-
       - name: Prepare static site
+        env:
+          RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
         run: |
           mkdir -p _site
           cp -R doc-check.html README.md CHANGELOG.md LICENSE .nojekyll docs specs _site/
-          cp doc-check.html _site/index.html
+          build_tag="$RELEASE_TAG"
+          if [[ -z "$build_tag" ]]; then
+            build_tag=$(git describe --tags --abbrev=0 --match 'v[0-9]*' --match '[0-9]*' HEAD 2>/dev/null || true)
+          fi
+          if [[ -n "$build_tag" ]]; then
+            node scripts/stamp-html.mjs _site/doc-check.html "$build_tag"
+          fi
+          cp _site/doc-check.html _site/index.html
+
+      - name: Test built DOCX checker
+        env:
+          DOC_CHECK_HTML: _site/doc-check.html
+        run: |
+          npm ci
+          npm test
 
       - name: Setup Pages
         uses: actions/configure-pages@v5

@@ -45,7 +45,7 @@ function zipParts(body, options = {}) {
   return {
     list: () => [...parts.keys()], has: name => parts.has(name),
     text: async name => parts.get(name),
-    bytes: async name => new TextEncoder().encode(parts.get(name))
+    bytes: async name => parts.get(name) instanceof Uint8Array ? parts.get(name) : new TextEncoder().encode(parts.get(name))
   };
 }
 
@@ -56,14 +56,89 @@ function json(value) { return JSON.parse(JSON.stringify(value)); }
 
 test('inline JavaScript compiles', () => { new vm.Script(source); });
 
-test('five sources pass; four sources fail for course and VKR', async () => {
+const testFile = { name: 'example.docx', size: 2000 };
+const byRule = (report, rule) => report.issues.find(issue => issue.rule === rule);
+
+test('profile thresholds and missing bibliography are reflected in the complete report', async () => {
   const c = runtime();
-  for (const [count, severity] of [[4, 'critical'], [5, 'ok']]) {
-    const parsed = await parse(c, p('Основной текст [1]') + sources(count));
-    assert.equal(check(c, 'checkReferencesAndSources', parsed).find(i => i.rule === 'SOURCES_COUNT').severity, severity);
+  for (const [profile, count, severity] of [
+    ['vkr', 5, 'critical'], ['vkr', 14, 'critical'], ['vkr', 15, 'ok'],
+    ['mdp', 14, 'critical'], ['mdp', 15, 'ok'], ['rmp', 4, 'info'], ['rmp', 5, 'ok']
+  ]) {
+    const parsed = await parse(c, p('Текст [1]') + sources(count));
+    const report = c.analyzeDocument(parsed, testFile, profile);
+    const finding = byRule(report, 'SOURCES_COUNT');
+    assert.equal(finding.severity, severity);
+    assert.ok(finding.requirement.includes(report.documentType.label));
+    assert.equal(report.facts.sources, count);
+    assert.equal(report.documentType.source, 'manual');
+    assert.ok(c.stripLargeFields(report).documentType.version);
   }
-  assert.equal(c.ruleAppliesToDocumentType(c.getRuleDocumentTypes('SOURCES_COUNT'), 'course'), true);
-  assert.equal(c.ruleAppliesToDocumentType(c.getRuleDocumentTypes('SOURCES_COUNT'), 'vkr'), true);
+  const parsed = await parse(c, p('Курсовая работа') + p('1. Этап работы'));
+  const generic = c.analyzeDocument(parsed, testFile);
+  assert.equal(generic.documentType.key, 'course');
+  assert.equal(generic.facts.sources, 0);
+  assert.equal(byRule(generic, 'SOURCES_SECTION_MISSING').severity, 'critical');
+  assert.equal(byRule(generic, 'SOURCES_COUNT'), undefined);
+  for (const profile of ['lab', 'unknown']) {
+    assert.equal(byRule(c.analyzeDocument(parsed, testFile, profile), 'SOURCES_SECTION_MISSING'), undefined);
+  }
+});
+
+test('automatic and manual profiles select the applicable chapter and task rules', async () => {
+  const c = runtime();
+  for (const [title, key] of [['Выпускная квалификационная работа','vkr'],
+    ['Междисциплинарная курсовая работа','mdp'], ['Курсовая работа по разработке игры','rmp'],
+    ['Лабораторная работа','lab'], ['Эксперимент','unknown']]) {
+    const parsed = await parse(c, p(title) + p('Кострома 2026') + heading('СОДЕРЖАНИЕ') +
+      heading('ВВЕДЕНИЕ') + heading('1 Анализ') + heading('2 Разработка') + heading('ЗАКЛЮЧЕНИЕ') + sources(15));
+    const report = c.analyzeDocument(parsed, testFile);
+    assert.equal(report.documentType.key, key);
+    if (key === 'rmp') assert.match(byRule(report, 'REQUIRED_SECTIONS').message, /раздел 3/);
+    if (key === 'mdp') assert.equal(byRule(report, 'TASKS_MISSING').severity, 'critical');
+    assert.equal(c.analyzeDocument(parsed, testFile, 'course').documentType.key, 'course');
+    assert.equal(c.analyzeDocument(parsed, testFile, 'auto').documentType.key, key);
+  }
+});
+
+test('bibliography aliases, contents page and appendices share one counting boundary', async () => {
+  const c = runtime();
+  for (const name of ['Список используемых источников', 'СПИСОК ИСПОЛЬЗОВАННЫХ ИСТОЧНИКОВ',
+    'Список источников', 'Библиографический список', 'Список литературы']) {
+    const parsed = await parse(c, heading('СОДЕРЖАНИЕ') + p(name) + heading('ВВЕДЕНИЕ') +
+      heading('1 Анализ') + heading('2 Разработка') + p('Текст [1]') + heading('ЗАКЛЮЧЕНИЕ') +
+      heading(name) + p('1. Книга') + p('[2] Журнал') + heading('ПРИЛОЖЕНИЕ А') +
+      p('1. Шаг проверки') + p('Дополнение [2]'));
+    const report = c.analyzeDocument(parsed, testFile, 'vkr');
+    assert.equal(report.facts.sources, 2);
+    assert.equal(byRule(report, 'SOURCES_SECTION_MISSING'), undefined);
+    assert.equal(byRule(report, 'REQUIRED_SECTIONS').severity, 'ok');
+    assert.equal(byRule(report, 'SOURCES_NUMBERED_FINAL_LIST').severity, 'ok');
+    assert.equal(byRule(report, 'CITATIONS_PRESENT').severity, 'ok');
+    assert.equal(byRule(report, 'SOURCES_UNCITED'), undefined);
+  }
+});
+
+test('both directions of citation matching have correct paragraph anchors', async () => {
+  const c = runtime();
+  const parsed = await parse(c, p('Текст [1, 4]') + sources(3));
+  const report = c.analyzeDocument(parsed, testFile, 'vkr');
+  const absent = byRule(report, 'CITATIONS_SEQUENCE'), unused = byRule(report, 'SOURCES_UNCITED');
+  assert.match(absent.message, /источников: 4/);
+  assert.equal(absent.examples[0].paragraphIndex, 1);
+  assert.match(unused.message, /2, 3/);
+  assert.deepEqual(json(unused.examples.map(e => e.paragraphIndex)), [4, 5]);
+  assert.equal(byRule(report, 'CITATIONS_PRESENT'), undefined);
+});
+
+test('duplicate bibliography labels and first mentions out of order are reported separately', async () => {
+  const c = runtime();
+  const parsed = await parse(c, p('Текст [2], далее [1].') + sources(2) + p('2. Другая запись'));
+  const vkr = c.analyzeDocument(parsed, testFile, 'vkr');
+  assert.match(byRule(vkr, 'SOURCES_DUPLICATE_NUMBERS').message, /2/);
+  assert.match(byRule(vkr, 'CITATIONS_FIRST_MENTION_ORDER').message, /2, 1/);
+  assert.equal(byRule(vkr, 'CITATIONS_PRESENT'), undefined);
+  assert.equal(byRule(c.analyzeDocument(parsed, testFile, 'rmp'), 'CITATIONS_FIRST_MENTION_ORDER'), undefined);
 });
 
 test('paragraph mark size does not override text or Markdown formatting', async () => {
@@ -220,6 +295,7 @@ test('huge numbering values terminate and gaps use compact intervals', () => {
 test('compound citations and page locators preserve all source numbers', () => {
   const c = runtime();
   assert.deepEqual(json(c.parseCitationNumbers('[1, 3; 5–7] [2, с. 67–69]').numbers), [1, 3, 5, 6, 7, 2]);
+  assert.deepEqual(json(c.parseCitationNumbers('[1, с. 14; 3, с. 21–24]').numbers), [1, 3]);
   assert.equal(c.parseCitationNumbers('[100000000000000000000]').invalid.length, 1);
   assert.equal(c.parseCitationNumbers('[1–999999]').invalid.length, 1);
 });
@@ -267,16 +343,210 @@ test('stale parsed document releases object URLs', async () => {
 
 for (const mode of ['optimized', 'placeholder']) test(`changing document during ${mode} export discards stale output`, async () => {
   const c = runtime(), pending = deferred();
-  Object.assign(c.stateForTest, { file: { name: 'A.docx', size: 100 }, parsed: { zip: 'A', media: ['A'] }, report: {} });
+  Object.assign(c.stateForTest, { file: { name: 'A.docx', size: 100 }, parsed: { zip: 'A', media: { images: ['A'], playback: new Map(), markers: new Map() } }, report: {} });
   c.setOptimizationButtonsDisabled = () => {}; c.showOptimizationStatus = () => {};
   c.downloadBlob = () => assert.fail('stale file downloaded');
   c.optimizeDocxImages = async zip => { assert.equal(zip, 'A'); return pending.promise; };
   c.buildPlaceholderDocxBlob = async zip => { assert.equal(zip, 'A'); return pending.promise; };
   c.buildOptimizedDocxBlob = () => assert.fail('mixed document exported');
   const operation = mode === 'optimized' ? c.exportOptimizedDocx() : c.exportPlaceholderDocx();
-  Object.assign(c.stateForTest, { file: { name: 'B.docx', size: 100 }, parsed: { zip: 'B', media: ['B'] }, loadToken: 1 });
+  Object.assign(c.stateForTest, { file: { name: 'B.docx', size: 100 }, parsed: { zip: 'B', media: { images: ['B'], playback: new Map(), markers: new Map() } }, loadToken: 1 });
   pending.resolve({ replacements: new Map([['A', {}]]), blob: { size: 1 } });
   await operation;
+});
+
+test('footer status uses the field paragraph and the active title footer', async () => {
+  const c = runtime();
+  const rels = '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rF" Type="' + R + '/footer" Target="footer1.xml"/></Relationships>';
+  const center = '<w:pPr><w:jc w:val="center"/></w:pPr>';
+  const field = '<w:fldSimple w:instr=" PAGE "/>';
+  const complex = '<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> PA</w:instrText></w:r><w:r><w:instrText>GE </w:instrText></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r>';
+  async function reportFor(footerBody, section) {
+    return c.analyzeDocument(await parse(c, p('Текст'), { section: '<w:sectPr>' + section + '</w:sectPr>',
+      parts: [['word/_rels/document.xml.rels',rels], ['word/footer1.xml','<w:ftr xmlns:w="' + W + '">' + footerBody + '</w:ftr>']] }), testFile);
+  }
+  const ordinary = '<w:footerReference w:type="default" r:id="rF"/>';
+  const title = '<w:footerReference w:type="first" r:id="rF"/>';
+  const literal = await reportFor(p('Группа 21'), ordinary);
+  const review = byRule(literal,'PAGE_NUMBERING_LITERAL');
+  assert.equal(review.severity,'manual');
+  assert.equal(review.fragment,'Группа 21');
+  assert.ok(literal.counts.manual > 0);
+  for (const code of [field, complex]) {
+    assert.equal(byRule(await reportFor('<w:p>' + center + code + '</w:p>',ordinary),'PAGE_NUMBERING_PRESENT').severity,'ok');
+  }
+  assert.equal(byRule(await reportFor('<w:p>' + center + '</w:p><w:p>' + field + '</w:p>',ordinary),'PAGE_NUMBERING_PRESENT').severity,'manual');
+  assert.equal(byRule(await reportFor('<w:p>' + field + '</w:p>',title),'TITLE_PAGE_NUMBER'),undefined);
+  assert.equal(byRule(await reportFor('<w:p>' + field + '</w:p>','<w:titlePg/>' + title),'TITLE_PAGE_NUMBER').severity,'critical');
+});
+
+const packageRelationships = (entries) =>
+  '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' + entries.map(([id, type, target, external]) =>
+    `<Relationship Id="${id}" Type="${R}/${type}" Target="${target}"${external ? ' TargetMode="External"' : ''}/>`).join('') + '</Relationships>';
+const drawingNs = 'http://schemas.openxmlformats.org/drawingml/2006/main';
+
+test('media placeholders remove recordings, keep adjacent content and resolve IDs within each Word part', async () => {
+  const c = runtime();
+  const manifest = '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="png" ContentType="image/png"/><Override PartName="/word/media/test%20clip.bin" ContentType="video/mp4"/><Default Extension="mp3" ContentType="audio/mpeg"/></Types>';
+  const mainRels = packageRelationships([['img','image','media/a.png'], ['r1','media','media/test%20clip.bin'],
+    ['secondLink','video','media/test%20clip.bin'], ['web','hyperlink','https://example.test/clip.mp4',true], ['note','package','embeddings/note.bin']]);
+  const headerRels = packageRelationships([['r1','audio','media/alarm.mp3']]);
+  const main = `<w:p><w:r><w:t>До</w:t><w:drawing xmlns:a="${drawingNs}"><a:videoFile r:link="secondLink"/><a:blip r:embed="img"/></w:drawing><w:t>После</w:t></w:r>
+    <w:hyperlink r:id="web"><w:r><w:t>Ссылка</w:t></w:r></w:hyperlink></w:p>
+    <w:p><w:r><w:object><w:movie r:id="r1"/></w:object></w:r><w:r><w:drawing xmlns:a="${drawingNs}"><a:blip r:embed="img"/></w:drawing></w:r></w:p>`;
+  const header = `<w:hdr xmlns:w="${W}" xmlns:r="${R}"><w:p><w:r><w:drawing xmlns:a="${drawingNs}"><a:audioFile r:link="r1"/></w:drawing></w:r></w:p></w:hdr>`;
+  const input = zipParts(main, { parts: [['[Content_Types].xml',manifest], ['word/_rels/document.xml.rels',mainRels],
+    ['word/_rels/header1.xml.rels',headerRels], ['word/header1.xml',header], ['word/media/a.png','image'],
+    ['word/media/test clip.bin','original video'], ['word/media/alarm.mp3','original audio'], ['word/embeddings/note.bin','keep this']] });
+  c.createPlaceholderPngBytes = async () => new Uint8Array([137,80,78,71]);
+  const result = await c.buildPlaceholderDocxBlob(input);
+  const output = await c.readZip(await result.blob.arrayBuffer());
+  assert.deepEqual([result.images, result.audio, result.video], [1,1,2]);
+  assert.equal(output.has('word/media/test clip.bin'), false);
+  assert.equal(output.has('word/media/alarm.mp3'), false);
+  assert.equal(output.has('word/media/a.png'), false);
+  assert.equal(await output.text('word/embeddings/note.bin'),'keep this');
+  assert.equal(await input.text('word/media/test clip.bin'),'original video');
+  assert.doesNotMatch(await output.text('[Content_Types].xml'), /test%20clip/);
+  const rels = await output.text('word/_rels/document.xml.rels');
+  assert.doesNotMatch(rels,/secondLink|Id="r1"|test%20clip/);
+  assert.match(rels,/https:\/\/example.test\/clip.mp4/);
+  assert.match(rels,/media\/docx_placeholder.png/);
+  assert.ok(output.has('word/media/docx_placeholder.png'));
+  const parsed = await c.parseDocx(output);
+  assert.match(parsed.bodyText,/До\[Видео\]После/);
+  assert.match(parsed.bodyText,/Ссылка/);
+  assert.match(await output.text('word/header1.xml'),/\[Аудио\]/);
+  assert.doesNotMatch(await output.text('word/_rels/header1.xml.rels'),/Id="r1"/);
+});
+
+test('audio-only report enables placeholder export and keeps image compression disabled', async () => {
+  const c = runtime();
+  const input = zipParts(`<w:p><w:r><w:drawing xmlns:a="${drawingNs}"><a:audioFile r:link="media"/></w:drawing></w:r></w:p>`,
+    {parts:[['word/_rels/document.xml.rels', packageRelationships([['media','audio','media/blob.bin']])],['word/media/blob.bin','sound']]});
+  const parsed = await c.parseDocx(input);
+  Object.assign(c.stateForTest, {parsed, file:{name:'sound.docx',size:5000}, report:{}});
+  const button = id => c.document.getElementById(id);
+  const checkButtons = () => {
+    assert.equal(button('exportPlaceholderDocxBtn').disabled, false);
+    assert.equal(button('exportOptimizedDocxBtn').disabled, true);
+    assert.equal(button('exportStrongOptimizedDocxBtn').disabled, true);
+  };
+  c.setOptimizationButtonsDisabled(false);
+  checkButtons();
+  let download;
+  c.downloadBlob = (name, blob) => { download = blob; };
+  await c.exportPlaceholderDocx();
+  const out = await c.readZip(await download.arrayBuffer());
+  assert.match(await out.text('word/document.xml'), /\[Аудио\]/);
+  assert.equal(out.list().some(name => name.startsWith('word/media/')), false);
+  checkButtons();
+});
+
+test('online Word video is labelled without needing an image or embedded file', async () => {
+  const c = runtime();
+  const input = zipParts('<w:p><w:r><w:drawing><wp15:webVideoPr xmlns:wp15="http://schemas.microsoft.com/office/word/2012/wordprocessingDrawing" embeddedHtml="player"/></w:drawing></w:r></w:p>');
+  const parsed = await c.parseDocx(input);
+  assert.equal(c.hasPlaceholderMedia(parsed.media), true);
+  const result = await c.buildPlaceholderDocxBlob(input, parsed.media);
+  const output = await c.readZip(await result.blob.arrayBuffer());
+  assert.equal(result.video, 1);
+  assert.doesNotMatch(await output.text('word/document.xml'), /webVideoPr|embeddedHtml/);
+  assert.match(await output.text('word/document.xml'), /\[Видео\]/);
+});
+
+// Make a Word Package compound file with a root Ole10Native stream in the FAT or mini FAT.
+function olePackage(filename, mini) {
+  const block = 512, size = mini ? 192 : 4096;
+  const buffer = Buffer.alloc((mini ? 5 : 11) * block);
+  const end = 0xfffffffe, free = 0xffffffff;
+  Buffer.from('d0cf11e0a1b11ae1','hex').copy(buffer);
+  buffer.writeUInt16LE(0x3e,24); buffer.writeUInt16LE(3,26);
+  buffer.writeUInt16LE(0xfffe,28); buffer.writeUInt16LE(9,30); buffer.writeUInt16LE(6,32);
+  buffer.writeUInt32LE(1,44); buffer.writeUInt32LE(1,48); buffer.writeUInt32LE(4096,56);
+  buffer.writeUInt32LE(mini ? 2 : end,60); buffer.writeUInt32LE(mini ? 1 : 0,64);
+  buffer.writeUInt32LE(end,68); buffer.fill(0xff,76,512); buffer.writeUInt32LE(0,76);
+  const fat = buffer.subarray(block,2*block);
+  fat.fill(0xff); fat.writeUInt32LE(0xfffffffd,0); fat.writeUInt32LE(end,4);
+  function directoryEntry(slot, name, type, child, start, length) {
+    const at = 2*block + slot*128;
+    const label = Buffer.from(name+'\0','utf16le');
+    label.copy(buffer,at); buffer.writeUInt16LE(label.length,at+64); buffer[at+66]=type; buffer[at+67]=1;
+    buffer.writeUInt32LE(free,at+68); buffer.writeUInt32LE(free,at+72); buffer.writeUInt32LE(child,at+76);
+    buffer.writeUInt32LE(start,at+116); buffer.writeUInt32LE(length,at+120);
+  }
+  directoryEntry(0,'Root Entry',5,1,mini ? 3 : end,mini ? size : 0);
+  directoryEntry(1,'\x01Ole10Native',2,free,mini ? 0 : 2,size);
+  if (mini) {
+    fat.writeUInt32LE(end,8); fat.writeUInt32LE(end,12);
+    buffer.fill(0xff,3*block,4*block);
+    for (let i=0;i<3;i++) buffer.writeUInt32LE(i===2 ? end : i+1,3*block+i*4);
+  } else {
+    for (let i=2;i<10;i++) fat.writeUInt32LE(i===9 ? end : i+1,i*4);
+  }
+  const start = (mini ? 4 : 3)*block;
+  buffer.writeUInt32LE(size-4,start); buffer.writeUInt16LE(2,start+4);
+  buffer.write(filename+'\0',start+6,'latin1');
+  return buffer;
+}
+
+test('Word OLE objects use the media ProgID or the packaged filename, and other attachments survive', async () => {
+  const c = runtime();
+  const names = ['small','large','pdf','avi','wave'];
+  const progIds = ['Package','Package','Package','AVIFile','SoundRec'];
+  const objects = names.map((id,i)=> `<w:r><w:object><o:OLEObject xmlns:o="urn:schemas-microsoft-com:office:office" ProgID="${progIds[i]}" r:id="${id}"/></w:object></w:r>`).join('');
+  const recordings = [olePackage('interview.mp3',true),olePackage('movie.mp4',false),olePackage('keep.pdf',true),'video','sound'];
+  const parts = names.map((id,i)=>['word/embeddings/'+id+'.bin',recordings[i]]);
+  parts.push(['word/_rels/document.xml.rels',packageRelationships(names.map(id=>[id,'oleObject','embeddings/'+id+'.bin']))]);
+  const input = zipParts('<w:p>'+objects+'</w:p>',{parts});
+  const result = await c.buildPlaceholderDocxBlob(input);
+  const out = await c.readZip(await result.blob.arrayBuffer());
+  assert.deepEqual([result.audio,result.video],[2,2]);
+  assert.deepEqual(Array.from(out.list()).filter(n=>n.startsWith('word/embeddings/')),['word/embeddings/pdf.bin']);
+  assert.deepEqual(Buffer.from(await out.bytes('word/embeddings/pdf.bin')),recordings[2]);
+  assert.match(await out.text('word/document.xml'), /r:id="pdf"/);
+  assert.match((await c.parseDocx(out)).bodyText,/\[Аудио\]\[Видео\]\[Видео\]\[Аудио\]/);
+});
+
+test('image preview reads bytes on demand once and releases a stale result', async () => {
+  const c = runtime();
+  const rels = '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="img" Type="' + R + '/image" Target="media/a.png"/></Relationships>';
+  const picture = '<w:p><w:r><w:drawing><a:blip xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" r:embed="img"/></w:drawing></w:r></w:p>';
+  const zip = zipParts(picture, {parts:[['word/_rels/document.xml.rels',rels],['word/media/a.png','image']]});
+  const pending = deferred();
+  let reads = 0;
+  zip.bytes = () => { reads++; return pending.promise; };
+  const parsed = await c.parseDocx(zip);
+  assert.equal(reads, 0);
+  c.stateForTest.parsed = parsed;
+  const preview = c.prepareDocumentImages(parsed);
+  assert.equal(c.prepareDocumentImages(parsed), preview);
+  assert.equal(reads, 1);
+  c.stateForTest.parsed = null;
+  pending.resolve(new Uint8Array([0]));
+  await preview;
+  assert.equal(parsed.imageObjectUrls.length, 0);
+  assert.equal(parsed.previewError, '');
+});
+
+test('Markdown variants are lazy, cached independently and reset when profile changes', async () => {
+  const c = runtime(), parsed = await parse(c, p('Текст [1]') + sources(3));
+  const state = c.stateForTest;
+  state.parsed = parsed;
+  state.report = c.analyzeDocument(parsed, testFile, 'vkr');
+  const original = c.buildAiMarkdown;
+  let calls = 0;
+  c.buildAiMarkdown = (...args) => { calls++; return original(...args); };
+  assert.equal(state.report.aiMarkdown, null);
+  const first = c.getReportMarkdown('document');
+  assert.equal(c.getReportMarkdown('document'), first);
+  assert.equal(calls, 1);
+  assert.equal(state.report.aiFormattingMarkdown, null);
+  assert.match(c.getReportMarkdown('formatting'),/Данные оформления/);
+  assert.equal(calls, 2);
+  state.report = c.analyzeDocument(parsed, testFile, 'rmp');
+  assert.match(c.getReportMarkdown('document'), /Курсовая по разработке игры/);
+  assert.equal(calls, 3);
 });
 
 test('ZIP round trip preserves every part and reads a DOCX', async () => {
@@ -320,6 +590,7 @@ if (process.env.DOC_CHECK_FIXTURES) {
       const zip = await c.readZip(buffer.buffer.slice(buffer.byteOffset, buffer.byteOffset + buffer.byteLength));
       const parsed = await c.parseDocx(zip);
       try {
+        parsed.imageObjectUrls = await c.attachParagraphImageSources(parsed.paragraphs, zip);
         assert.ok(parsed.paragraphs.length);
         assert.ok(parsed.paragraphs.every(p => Number.isInteger(p.wordSectionIndex)));
         const report = c.analyzeDocument(parsed, { name, size: buffer.length });

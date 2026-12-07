@@ -136,6 +136,14 @@
       font-weight: 700;
     }
 
+    .app-version {
+      display: inline-block;
+      color: var(--muted);
+      font-size: 13px;
+      font-weight: 400;
+      white-space: nowrap;
+    }
+
     .brand p {
       margin: 2px 0 0;
       color: var(--muted);
@@ -285,12 +293,16 @@
 
     .summary-grid {
       display: grid;
-      grid-template-columns: repeat(5, minmax(120px, 1fr));
+      grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
       gap: 10px;
       margin-bottom: 14px;
     }
 
     .document-type-banner {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px 12px;
       background: var(--surface);
       border: 1px solid var(--border);
       border-radius: var(--radius);
@@ -298,12 +310,8 @@
       margin-bottom: 10px;
     }
 
-    .document-type-banner strong {
-      display: block;
-      font-size: 18px;
-      line-height: 1.25;
-      margin-bottom: 4px;
-    }
+    .document-type-banner select { max-width: 100%; }
+    .document-type-banner label { font-weight: 600; }
 
     .document-type-banner span {
       color: var(--muted);
@@ -408,6 +416,10 @@
 
     .issue.critical { border-left-color: var(--critical); }
     .issue.warning { border-left-color: var(--warning); }
+    .issue.manual { border-left-color: #6941a5; }
+    .metric.manual strong { color: #6941a5; }
+    .badge.manual, .document-issue-chip.manual { color: #563481; background: #f0eafa; }
+    .document-paragraph.manual { border-left-color: #6941a5; }
     .issue.info { border-left-color: var(--info); }
     .issue.ok { border-left-color: var(--ok); }
 
@@ -1034,7 +1046,10 @@
         <div class="brand">
           <div class="brand-mark">ВКР</div>
           <div>
-            <h1><span id="appTitle">Самопроверка оформления DOCX</span></h1>
+            <h1>
+              <span id="appTitle">Самопроверка оформления DOCX</span>
+              <small class="app-version">v0.31 (<time datetime="2026-12-07">07.12.2026</time>)</small>
+            </h1>
             <p id="appSubtitle">Локальная проверка по OpenXML: разметка, структура, ссылки и экспорт для ИИ</p>
           </div>
         </div>
@@ -1042,7 +1057,7 @@
           <div class="top-actions-row">
             <button id="exportOptimizedDocxBtn" disabled title="Создать копию DOCX: изображения сохраняют разрешение и перекодируются в JPEG 85%">Сжать DOCX</button>
             <button id="exportStrongOptimizedDocxBtn" disabled title="Создать копию DOCX с очень сильным сжатием изображений">Сжать сильно DOCX</button>
-            <button id="exportPlaceholderDocxBtn" disabled title="Создать копию DOCX, где все изображения заменены одной заглушкой">DOCX с одной заглушкой</button>
+            <button id="exportPlaceholderDocxBtn" disabled title="Заменить изображения заглушкой, аудио и видео — подписями в документе">DOCX с заглушками</button>
           </div>
           <div class="top-actions-row">
             <button id="exportReportBtn" disabled>Скачать отчёт JSON</button>
@@ -1084,7 +1099,11 @@
         </div>
 
         <div id="results" class="hidden">
-          <div class="document-type-banner" id="documentTypeBanner"></div>
+          <div class="document-type-banner">
+            <label for="profileSelect">Профиль проверки</label>
+            <select id="profileSelect"></select>
+            <span id="documentTypeBanner" aria-live="polite"></span>
+          </div>
           <div class="summary-grid" id="summaryGrid"></div>
 
           <div class="tabs" role="tablist">
@@ -1102,6 +1121,7 @@
                 <button data-severity="all" aria-pressed="false">Все</button>
                 <button data-severity="critical">Критично</button>
                 <button data-severity="warning">Исправить</button>
+                <button data-severity="manual">Проверить вручную</button>
                 <button data-severity="info">Рекомендации</button>
                 <button data-severity="ok">OK</button>
               </div>
@@ -1176,7 +1196,7 @@
     const CT_NS = "http://schemas.openxmlformats.org/package/2006/content-types";
     const MM_PER_TWIP = 25.4 / 1440;
     const TABLE_WIDTH_TOLERANCE_MM = 2;
-    const MIN_SOURCE_COUNT = 5;
+    const PROFILE_VERSION = "1.0";
     const ZIP_LIMITS = { fileBytes: 128 * 1024 * 1024, totalBytes: 512 * 1024 * 1024, entryBytes: 128 * 1024 * 1024, xmlBytes: 32 * 1024 * 1024, entries: 10000 };
     const IMAGE_OPTIMIZATION_PRESETS = {
       normal: {
@@ -1203,35 +1223,77 @@
       }
     };
     const PLACEHOLDER_MEDIA_NAME = "word/media/docx_placeholder.png";
-    const MAIN_SECTIONS = /^(введение|заключение|список использованных источников|список источников|библиографический список|оглавление|содержание)$/i;
-    const DOCUMENT_TYPE_LABELS = {
-      vkr: "ВКР",
-      course: "Курсовая",
-      lab: "Лабораторная",
-      unknown: "Тип не определен"
+    const MAIN_SECTIONS = /^(введение|заключение|оглавление|содержание)$/i;
+    const SOURCE_HEADING = /^(список (?:использованных |используемых )?источников|библиографический список|список литературы)$/iu;
+    const PROFILES = {
+      vkr: { label: "ВКР", sources: 15, minimumSeverity: "critical" },
+      mdp: { label: "Междисциплинарная курсовая (МДП)", sources: 15, minimumSeverity: "critical" },
+      rmp: { label: "Курсовая по разработке игры (РМП)", sources: 5, minimumSeverity: "info" },
+      course: { label: "Курсовая — общая проверка" },
+      lab: { label: "Лабораторная" },
+      unknown: { label: "Универсальная проверка" }
     };
+    const thesisTypes = ["vkr", "mdp"];
+    const bibliographyTypes = ["vkr", "mdp", "rmp", "course"];
     const RULE_DOCUMENT_TYPES = new Map([
-      ["REQUIRED_SECTIONS", ["vkr"]],
-      ["TASKS_MISSING", ["vkr"]],
-      ["TASKS_COUNT", ["vkr"]],
-      ["SOURCES_SECTION_MISSING", ["vkr"]],
-      ["SOURCES_NUMBERED_FINAL_LIST", ["vkr", "course"]],
-      ["SOURCES_COUNT", ["vkr", "course"]],
-      ["CITATIONS_MISSING", ["vkr"]],
-      ["CITATIONS_SEQUENCE", ["vkr", "course"]],
-      ["CITATIONS_PRESENT", ["vkr"]],
-      ["SECTION_NUMBERING_SKIP", ["vkr"]],
-      ["SECTION_NUMBERING_DUPLICATES", ["vkr"]],
-      ["IMAGES_MISSING", ["vkr"]],
-      ["CHAPTER_2_SCREENSHOTS", ["vkr"]],
-      ["TABLES_MISSING", ["vkr"]]
+      ["REQUIRED_SECTIONS", ["vkr", "mdp", "rmp"]],
+      ["TASKS_MISSING", thesisTypes],
+      ["TASKS_COUNT", thesisTypes],
+      ["SOURCES_SECTION_MISSING", bibliographyTypes],
+      ["SOURCES_NUMBERED_FINAL_LIST", bibliographyTypes],
+      ["SOURCES_COUNT", ["vkr", "mdp", "rmp"]],
+      ["CITATIONS_MISSING", bibliographyTypes],
+      ["CITATIONS_SEQUENCE", bibliographyTypes],
+      ["SOURCES_UNCITED", bibliographyTypes],
+      ["SOURCES_DUPLICATE_NUMBERS", bibliographyTypes],
+      ["CITATIONS_FIRST_MENTION_ORDER", thesisTypes],
+      ["CITATIONS_PRESENT", bibliographyTypes],
+      ["SECTION_NUMBERING_SKIP", thesisTypes],
+      ["SECTION_NUMBERING_DUPLICATES", thesisTypes],
+      ["IMAGES_MISSING", thesisTypes],
+      ["CHAPTER_2_SCREENSHOTS", thesisTypes],
+      ["TABLES_MISSING", thesisTypes]
     ]);
+
+    const RULE_REQUIREMENTS = new Map([
+      ["PAGE_MARGINS PAGE_MARGINS_MISSING", "Поля страницы: слева 30 мм, справа 10 мм, сверху и снизу 20 мм."],
+      ["PAGE_SIZE_MISSING PAGE_SIZE_A4", "Формат страницы — A4."],
+      ["FONT_FAMILY FONT_FAMILY_INHERITED", "Для основного текста используется Times New Roman."],
+      ["FONT_SIZE FONT_SIZE_UNDETERMINED", "Основной текст — 14 пт, текст таблиц — 12 или 14 пт."],
+      ["TEXT_COLOR_BLACK", "Цвет текста — чёрный или автоматический."],
+      ["INLINE_BOLD_TEXT ITALIC_TEXT", "В обычном тексте используется прямое начертание без полужирного выделения."],
+      ["UNDERLINED_TEXT", "Подчёркивание обычного текста требует проверки."],
+      ["LINE_SPACING LINE_SPACING_INHERITED", "Межстрочный интервал основного текста — 1,5."],
+      ["PARAGRAPH_SPACING_ZERO PARAGRAPH_SPACING_UNDETERMINED", "Интервалы до и после абзаца — 0 пт."],
+      ["FIRST_LINE_INDENT", "Отступ первой строки основного текста — 1,25 см."],
+      ["CENTERED_TEXT_NO_INDENT", "У центрированного абзаца отсутствует отступ первой строки."],
+      ["CENTERED_UPPERCASE_HEADING_BOLD", "Для центрированного заголовка прописными буквами проверяется полужирное начертание."],
+      ["TEXT_ALIGNMENT", "Обычные текстовые абзацы выравниваются по ширине."],
+      ["FIGURE_CAPTIONS FIGURE_CAPTION_LABEL", "Подпись рисунка содержит обозначение, номер и название, например «Рис. 1. Название»."],
+      ["FIGURE_CAPTION_FORMATTING", "Подпись рисунка выравнивается по центру без абзацного отступа."],
+      ["TITLE_TRAILING_DOT", "В конце заголовка не ставится точка."],
+      ["TASKS_COUNT TASKS_MISSING", "Во введении формулируются от 5 до 7 задач."],
+      ["SECTION_NUMBERING_SKIP SECTION_NUMBERING_DUPLICATES", "Номера разделов следуют по порядку и не повторяются."],
+      ["FIGURE_NUMBERING TABLE_NUMBERING", "Номера подписей одного вида не повторяются."],
+      ["LIST_MARKERS_ALLOWED", "Для перечислений используются тире или строчные буквы со скобкой. Цифровые маркеры используются в библиографии."],
+      ["MANUAL_LISTS", "Для редактируемых перечней рекомендуются списки Word."],
+      ["SEMICOLON_LIST_STYLE", "Пункты перечисления с точкой с запятой начинаются со строчной буквы, последний заканчивается точкой."],
+      ["IMAGES_MISSING CHAPTER_2_SCREENSHOTS", "Результат разработки во второй главе иллюстрируется скриншотами."],
+      ["TABLES_MISSING", "Наличие сравнительной таблицы сверяется с заданием."],
+      ["TABLE_WIDTH TABLE_WIDTH_UNDETERMINED", "Таблица занимает рабочую ширину страницы своего раздела без отступа слева."],
+      ["FIGURE_REFERENCE_BEFORE", "Ссылка на рисунок размещается в тексте до него."],
+      ["FIRST_PERSON", "Для учебного текста рекомендуется нейтральное изложение."],
+      ["DOUBLE_SPACES", "Слова в обычном тексте разделяются одним пробелом."],
+      ["HYPHEN_AS_DASH MIXED_DASH_TYPES DASH_INSIDE_WORD", "Внутри сложного слова используется дефис, в предложении — тире с единообразным начертанием."],
+      ["ENGLISH_WORDS_IN_QUOTES", "Уместность кавычек вокруг англоязычного термина проверяется по контексту."]
+    ].flatMap(([rules, text]) => rules.split(" ").map(rule => [rule, text])));
 
     const state = {
       loadToken: 0,
       file: null,
       parsed: null,
       report: null,
+      activeTab: "issues",
       activeSeverity: "remarks",
       activeIssueId: null,
       issueExampleCursors: {},
@@ -1246,6 +1308,7 @@
       fileMeta: document.getElementById("fileMeta"),
       emptyState: document.getElementById("emptyState"),
       results: document.getElementById("results"),
+      profileSelect: document.getElementById("profileSelect"),
       documentTypeBanner: document.getElementById("documentTypeBanner"),
       summaryGrid: document.getElementById("summaryGrid"),
       issueList: document.getElementById("issueList"),
@@ -1280,6 +1343,17 @@
     }
 
     function setupUi() {
+      els.profileSelect.innerHTML = '<option value="auto">Определить автоматически</option>' +
+        Object.entries(PROFILES).map(([key, profile]) => `<option value="${key}">${escapeHtml(profile.label)}</option>`).join("");
+      els.profileSelect.addEventListener("change", () => {
+        if (!state.parsed) return;
+        state.activeIssueId = null;
+        state.issueExampleCursors = {};
+        state.documentJumpToken++;
+        state.report = analyzeDocument(state.parsed, state.file, els.profileSelect.value);
+        renderSummary();
+        switchTab(state.activeTab);
+      });
       els.fileInput.addEventListener("change", event => {
         const file = event.target.files && event.target.files[0];
         event.target.value = "";
@@ -1348,12 +1422,12 @@
 
       els.exportMarkdownBtn.addEventListener("click", () => {
         if (!state.report) return;
-        downloadText(safeBaseName(state.file.name) + "_ai.md", state.report.aiMarkdown, "text/markdown;charset=utf-8");
+        downloadText(safeBaseName(state.file.name) + "_ai.md", getReportMarkdown("document"), "text/markdown;charset=utf-8");
       });
 
       els.exportFormattingMarkdownBtn.addEventListener("click", () => {
         if (!state.report) return;
-        downloadText(safeBaseName(state.file.name) + "_ai_formatting.md", state.report.aiFormattingMarkdown, "text/markdown;charset=utf-8");
+        downloadText(safeBaseName(state.file.name) + "_ai_formatting.md", getReportMarkdown("formatting"), "text/markdown;charset=utf-8");
       });
 
       els.markdownVariantSelect.addEventListener("change", renderMarkdown);
@@ -1384,6 +1458,12 @@
       const token = ++state.loadToken;
       releaseParsedResources(state.parsed);
       state.file = file;
+      els.profileSelect.value = "auto";
+      state.activeTab = "issues";
+      els.aiMarkdown.value = "";
+      els.rawXml.value = "";
+      for (const pane of [els.documentViewer, els.documentInspector, els.structureRows, els.issueList]) pane.textContent = "";
+      state.documentJumpToken++;
       state.parsed = null;
       state.report = null;
       state.activeIssueId = null;
@@ -1411,8 +1491,6 @@
           return;
         }
         const report = analyzeDocument(parsed, file);
-        report.aiMarkdown = buildAiMarkdown(parsed, report);
-        report.aiFormattingMarkdown = buildAiMarkdown(parsed, report, { includeFormattingData: true });
         state.parsed = parsed;
         parsedForCleanup = null;
         state.report = report;
@@ -1432,7 +1510,7 @@
     function showLoading(file) {
       els.exportOptimizedDocxBtn.textContent = "Сжать DOCX";
       els.exportStrongOptimizedDocxBtn.textContent = "Сжать сильно DOCX";
-      els.exportPlaceholderDocxBtn.textContent = "DOCX с одной заглушкой";
+      els.exportPlaceholderDocxBtn.textContent = "DOCX с заглушками";
       els.fileMeta.innerHTML = `
         <div><strong>${escapeHtml(file.name)}</strong></div>
         <div>${formatBytes(file.size)}</div>
@@ -1646,14 +1724,13 @@
       const numbering = parseNumbering(xml.numbering);
       const formattingReader = createFormattingReader({ xml });
       const paragraphs = parseParagraphs(xml.document, styleInfo, numbering, rels, formattingReader);
-      assignSections(paragraphs);
+      const bibliography = assignSections(paragraphs);
 
-      const sections = await parseSections(xml.document, rels, zip, paragraphs);
-      const media = zip.list().filter(name => name.startsWith("word/media/"));
+      const sections = await parseSections(xml.document, rels, zip, paragraphs, formattingReader);
+      const media = await collectDocumentMedia(zip, xml.document, xmlText.document);
       const tables = parseTables(xml.document, paragraphs);
       const bodyText = paragraphs.map(p => p.text).filter(Boolean).join("\n");
       const headings = paragraphs.filter(p => p.role === "heading" || p.role === "section");
-      const imageObjectUrls = await attachParagraphImageSources(paragraphs, zip);
 
       return {
         zip,
@@ -1664,7 +1741,10 @@
         rels,
         numbering,
         paragraphs,
-        imageObjectUrls,
+        bibliography,
+        imageObjectUrls: [],
+        previewPromise: null,
+        previewError: "",
         sections,
         media,
         tables,
@@ -1823,7 +1903,6 @@
       });
 
       assignListLabels(paragraphs, numbering);
-      refineParagraphRoles(paragraphs);
       return paragraphs;
     }
 
@@ -1987,10 +2066,10 @@
       if (!text) return "empty";
       if (inTable) return "tableText";
       if (/heading|заголовок/i.test(styleName) || /^Heading/i.test(styleId)) return "heading";
-      if (MAIN_SECTIONS.test(normalized)) return "section";
+      if (MAIN_SECTIONS.test(normalized) || isSourcesSection(normalized)) return "section";
       if (/^(рис\.?|рисунок)\s*\d+/i.test(text)) return "figureCaption";
       if (/^таблица\s*\d+/i.test(text)) return "tableCaption";
-      if (/^приложение\s+[а-яa-z0-9]/i.test(text)) return "section";
+      if (isAppendixHeading(text)) return "section";
       return "body";
     }
 
@@ -2002,13 +2081,14 @@
       return !p.inTable && !p.isToc && !p.isTitlePage && ["heading", "section"].includes(p.role);
     }
 
-    function refineParagraphRoles(paragraphs) {
-      let inSources = false;
-      paragraphs.forEach(p => {
-        if (p.inTable) return;
-        if (isSourcesSection(p.text)) { inSources = true; p.role = "section"; return; }
-        if (/^приложение(?:\s|$)/iu.test(p.text)) inSources = false;
-        if (inSources) { p.role = "body"; p.isSourceItem = true; return; }
+    function refineParagraphRoles(paragraphs, bibliography) {
+      paragraphs.forEach((p, index) => {
+        if (p.inTable || p.isToc || p.isTitlePage) return;
+        if (index === bibliography.start) { p.role = "section"; return; }
+        if (bibliography.start >= 0 && index > bibliography.start && index < bibliography.end) {
+          p.role = "body";
+          return;
+        }
         if (Number.isInteger(p.outlineLevel) && p.outlineLevel >= 0 && p.outlineLevel < 9) p.role = "heading";
         if (p.role !== "body" || p.hasNumbering || p.text.length > 180 || /[.!?;:]$/.test(p.text)) return;
         const numbered = p.text.match(/^(\d+(?:\.\d+)*)\.?\s+\S/);
@@ -2021,32 +2101,39 @@
     function assignSections(paragraphs) {
       const tocIndex = paragraphs.findIndex(p => /^(содержание|оглавление)$/i.test(normalizeHeading(p.text)));
       const introIndex = paragraphs.findIndex(p => /^введение$/i.test(normalizeHeading(p.text)));
-      const titleEndIndex = detectTitlePageEndIndex(paragraphs, tocIndex);
+      const titleEndIndex = detectTitlePageEndIndex(paragraphs, tocIndex, introIndex);
       let current = "До основного текста";
       let currentKey = "front";
 
       paragraphs.forEach((p, i) => {
-        if (titleEndIndex >= 0 && i <= titleEndIndex) p.isTitlePage = true;
-        if (tocIndex >= 0 && introIndex > tocIndex && i > tocIndex && i < introIndex) p.isToc = true;
+        p.isTitlePage = i <= titleEndIndex;
+        p.isToc = tocIndex >= 0 && i > tocIndex && i < introIndex;
+      });
+      const bibliography = locateBibliography(paragraphs);
+      refineParagraphRoles(paragraphs, bibliography);
+
+      paragraphs.forEach((p, i) => {
         const heading = paragraphHeadingText(p);
         const chapterMatch = heading.match(/^(?:глава\s+)?(\d+)(?:\.\d+)*\.?\s+\S/u);
-        if (isStructuralHeading(p) && (MAIN_SECTIONS.test(heading) || chapterMatch || /^приложение(?:\s|$)/iu.test(heading))) {
+        if (isStructuralHeading(p) && (MAIN_SECTIONS.test(heading) || i === bibliography.start || i === bibliography.end || chapterMatch || isAppendixHeading(p.text))) {
           current = p.text || current;
           currentKey = chapterMatch ? `chapter-${chapterMatch[1]}` : heading.toLowerCase();
         }
         p.section = current;
         p.sectionKey = currentKey;
       });
+      return bibliography;
     }
 
-    function detectTitlePageEndIndex(paragraphs, tocIndex) {
+    function detectTitlePageEndIndex(paragraphs, tocIndex, introIndex) {
       const kostromaIndex = paragraphs.findIndex(p => /^кострома(?:\s|$)/iu.test(normalizeHeading(p.text)));
       const firstBreakIndex = paragraphs.findIndex((p, index) => index > 0 && (p.pageBreakBefore || paragraphs[index - 1].hardPageBreak));
-      const candidates = [kostromaIndex, firstBreakIndex >= 0 ? firstBreakIndex - 1 : -1, tocIndex >= 0 ? tocIndex - 1 : -1].filter(index => index >= 0);
-      return candidates.length ? Math.min(...candidates) : -1;
+      const boundaries = [tocIndex, introIndex, firstBreakIndex].filter(index => index >= 0);
+      if (kostromaIndex >= 0) boundaries.push(kostromaIndex + 1);
+      return boundaries.length ? Math.min(...boundaries) - 1 : -1;
     }
 
-    async function parseSections(documentXml, rels, zip, paragraphs = []) {
+    async function parseSections(documentXml, rels, zip, paragraphs, formattingReader) {
       const paragraphNodes = Array.from(documentXml.getElementsByTagNameNS(W_NS, "p"));
       const paragraphIndexes = new Map(paragraphNodes.map((node, index) => [node, index + 1]));
       const sectPrs = Array.from(documentXml.getElementsByTagNameNS(W_NS, "sectPr"))
@@ -2067,27 +2154,22 @@
             type: attr(ref, "type") || "default",
             id,
             target: rel ? normalizeWordTarget(rel.target) : "",
-            xml: "",
-            hasPageField: false,
-            hasLiteralNumber: false,
-            centered: false
+            pageAlignments: [],
+            literalText: ""
           };
         });
 
         for (const footer of footerRefs) {
           if (footer.target && zip.has(footer.target)) {
-            footer.xml = await zip.text(footer.target);
-            const footerDoc = parseXml(footer.xml, footer.target);
-            const footerText = textOfNode(footerDoc).replace(/\s+/g, " ").trim();
-            const instr = Array.from(footerDoc.getElementsByTagNameNS(W_NS, "instrText")).map(n => n.textContent).join(" ");
-            const simple = Array.from(footerDoc.getElementsByTagNameNS(W_NS, "fldSimple")).map(n => attr(n, "instr")).join(" ");
-            footer.hasPageField = /\bPAGE\b/i.test(instr + " " + simple);
-            footer.hasLiteralNumber = /\b\d{1,3}\b/.test(footerText);
-            footer.centered = Array.from(footerDoc.getElementsByTagNameNS(W_NS, "p")).some(p => {
-              const pPr = firstChild(p, "pPr");
-              const jc = pPr ? valueOf(firstChild(pPr, "jc")) : "";
-              return jc === "center";
-            });
+            const footerDoc = parseXml(await zip.text(footer.target), footer.target);
+            for (const p of Array.from(footerDoc.getElementsByTagNameNS(W_NS, "p"))) {
+              if (hasPageNumberField(p)) {
+                footer.pageAlignments.push(formattingReader.read(p).paragraph.align || "");
+              } else {
+                const text = textOfNode(p).trim();
+                if (!footer.literalText && /\b\d+\b/u.test(text)) footer.literalText = shorten(text, 160);
+              }
+            }
           }
         }
 
@@ -2219,42 +2301,21 @@
       return Number.isFinite(value) ? value : undefined;
     }
 
-    function detectDocumentType(parsed) {
-      const titleParagraphs = parsed.paragraphs.filter(p => p.isTitlePage && p.text);
-      const fallbackParagraphs = parsed.paragraphs.filter(p => p.text).slice(0, 40);
-      const sourceParagraphs = titleParagraphs.length ? titleParagraphs : fallbackParagraphs;
-      const titleText = normalizeDocumentTypeText(sourceParagraphs.map(p => p.text).join(" "));
-
-      if (/выпускн[а-яё]*\s+квалификационн[а-яё]*\s+работ[а-яё]*/i.test(titleText)) {
-        return {
-          key: "vkr",
-          label: "ВКР",
-          source: "title-page",
-          note: "Проверяется по содержанию титульного листа"
-        };
-      }
-      if (/курсов(ая|ой)/i.test(titleText)) {
-        return {
-          key: "course",
-          label: "Курсовая",
-          source: "title-page",
-          note: "Проверяется по содержанию титульного листа"
-        };
-      }
-      if (/лабораторная/i.test(titleText)) {
-        return {
-          key: "lab",
-          label: "Лабораторная",
-          source: "title-page",
-          note: "Проверяется по содержанию титульного листа"
-        };
-      }
-      return {
-        key: "unknown",
-        label: "Тип документа не определен (только универсальные правила проверки)",
-        source: "title-page",
-        note: "Проверяется по содержанию титульного листа"
-      };
+    function detectDocumentType(parsed, selected = "auto") {
+      const title = parsed.paragraphs.filter(p => p.isTitlePage && p.text);
+      const paragraphs = title.length ? title : parsed.paragraphs.filter(p => p.text).slice(0, 40);
+      const text = normalizeDocumentTypeText(paragraphs.map(p => p.text).join(" "));
+      let key = "unknown";
+      if (/выпускн[а-яё]*\s+квалификационн[а-яё]*\s+работ[а-яё]*|(?:^|\s)вкр(?:\s|$)/iu.test(text)) key = "vkr";
+      else if (/междисциплинарн[а-яё]*\s+(?:курсов[а-яё]*|проект)|(?:^|\s)мдп(?:\s|$)/iu.test(text)) key = "mdp";
+      else if (/курсов(?:ая|ой)/iu.test(text)) {
+        key = /разработк[аеиу]\s+(?:компьютерной\s+)?игры|(?:^|\s)рмп(?:\s|$)/iu.test(text) ? "rmp" : "course";
+      } else if (/лабораторная/iu.test(text)) key = "lab";
+      let source = title.length ? "title-page" : "opening-text";
+      if (Object.hasOwn(PROFILES, selected)) { key = selected; source = "manual"; }
+      const note = source === "manual" ? "Выбран вручную" : key === "unknown" ? "Тип работы не распознан"
+        : source === "title-page" ? "Определён по титульному листу" : "Определён по началу документа";
+      return { key, label: PROFILES[key].label, version: PROFILE_VERSION, source, note };
     }
 
     function normalizeDocumentTypeText(text) {
@@ -2274,12 +2335,12 @@
     }
 
     function formatRuleDocumentTypes(documentTypes) {
-      return documentTypes.map(type => DOCUMENT_TYPE_LABELS[type] || type).join(", ");
+      return documentTypes.map(type => PROFILES[type]?.label || type).join(", ");
     }
 
-    function analyzeDocument(parsed, file) {
+    function analyzeDocument(parsed, file, selectedProfile = "auto") {
       const issues = [];
-      const documentType = detectDocumentType(parsed);
+      const documentType = detectDocumentType(parsed, selectedProfile);
       parsed.documentType = documentType;
       const add = issue => {
         const documentTypes = getRuleDocumentTypes(issue.rule);
@@ -2287,6 +2348,7 @@
         issues.push({
           id: `${issue.rule}-${issues.length + 1}`,
           confidence: issue.confidence || "high",
+          requirement: RULE_REQUIREMENTS.get(issue.rule) || "",
           documentTypes,
           documentTypeLabels: formatRuleDocumentTypes(documentTypes),
           fragment: issue.fragment || "",
@@ -2325,8 +2387,8 @@
         okCount,
         facts,
         issues,
-        aiMarkdown: "",
-        aiFormattingMarkdown: ""
+        aiMarkdown: null,
+        aiFormattingMarkdown: null
       };
     }
 
@@ -2511,60 +2573,71 @@
       }
     }
 
-    function checkPageNumbering(parsed, add) {
-      const allFooters = parsed.sections.flatMap(s => s.footerRefs);
-      const defaultFooters = allFooters.filter(f => f.type === "default");
-      const firstFooters = allFooters.filter(f => f.type === "first");
-      const hasDefaultPage = defaultFooters.some(f => f.hasPageField || f.hasLiteralNumber);
-      const hasFirstPage = firstFooters.some(f => f.hasPageField || f.hasLiteralNumber);
-      const hasTitlePg = parsed.sections.some(s => s.titlePageDifferentFirst);
-      const centeredDefault = defaultFooters.some(f => f.centered);
+    function hasPageNumberField(paragraph) {
+      const isPage = code => /^\s*PAGE(?:\s|\\|$)/i.test(code);
+      const fields = [];
+      for (const element of Array.from(paragraph.getElementsByTagNameNS(W_NS, "*"))) {
+        if (element.localName === "fldSimple" && isPage(attr(element, "instr"))) return true;
+        if (element.localName === "fldChar") {
+          const type = attr(element, "fldCharType");
+          if (type === "begin") fields.push("");
+          if (type === "separate" && fields.length && isPage(fields.at(-1))) return true;
+          if (type === "end" && isPage(fields.pop() || "")) return true;
+        } else if (element.localName === "instrText" && fields.length) {
+          fields[fields.length - 1] += element.textContent;
+        }
+      }
+      return false;
+    }
 
-      if (!hasDefaultPage) {
-        add({
-          severity: "critical",
-          rule: "PAGE_NUMBERING_MISSING",
-          title: "Не найдена нумерация страниц после титульного листа",
-          message: "В обычном нижнем колонтитуле не найдено поле PAGE или явный номер страницы.",
-          recommendation: "Вставить номер страницы внизу по центру, начиная с содержания.",
-          confidence: "high"
-        });
-      } else {
-        add({
-          severity: "ok",
-          rule: "PAGE_NUMBERING_PRESENT",
-          title: "Найдена нумерация страниц",
-          message: "В обычном колонтитуле обнаружено поле PAGE или номер страницы.",
-          recommendation: centeredDefault ? "Без действий." : "Проверить вручную, что номер расположен по центру нижней части листа.",
-          confidence: centeredDefault ? "high" : "medium"
-        });
+    function checkPageNumbering(parsed, add) {
+      const requirement = "После титульного листа номер страницы должен находиться внизу по центру.";
+      if (!parsed.sections.length) {
+        add({ severity: "manual", rule: "PAGE_NUMBERING_UNDETERMINED", title: "Проверьте нумерацию страниц",
+          requirement, message: "Параметры разделов Word не найдены.", recommendation: "Откройте нижние колонтитулы в Word." });
+        return;
+      }
+      let ordinaryFooter = null;
+      for (const section of parsed.sections) {
+        ordinaryFooter = section.footerRefs.find(f => f.type === "default") || ordinaryFooter;
+        if (parsed.sections.length > 1 && section.endParagraphIndex > 0 &&
+            parsed.paragraphs[section.endParagraphIndex - 1]?.isTitlePage) continue;
+        const location = `Раздел Word ${section.index}, обычный нижний колонтитул.`;
+        if (ordinaryFooter?.pageAlignments.length) {
+          const centered = ordinaryFooter.pageAlignments.every(align => align === "center");
+          add({ severity: centered ? "ok" : "manual", rule: "PAGE_NUMBERING_PRESENT",
+            title: centered ? "Найден номер страницы по центру" : "Проверьте положение номера страницы",
+            requirement, message: `${location} Обнаружено поле PAGE.`,
+            recommendation: centered ? "Без действий." : "Проверьте положение абзаца с полем PAGE, включая табуляцию." });
+        } else if (ordinaryFooter?.literalText) {
+          add({ severity: "manual", rule: "PAGE_NUMBERING_LITERAL", title: "Число в колонтитуле требует проверки",
+            requirement, message: `${location} Найдено число, поле PAGE отсутствует.`, fragment: ordinaryFooter.literalText,
+            recommendation: "Проверьте, относится ли число к нумерации. Для автоматической нумерации вставьте поле номера страницы." });
+        } else {
+          add({ severity: "critical", rule: "PAGE_NUMBERING_MISSING", title: "Не найден номер страницы",
+            requirement, message: `${location} Поле PAGE и числовой текст не найдены.`,
+            recommendation: "Проверьте колонтитул этого раздела и вставьте номер страницы." });
+        }
       }
 
-      if (hasFirstPage) {
-        add({
-          severity: "critical",
-          rule: "TITLE_PAGE_NUMBER",
-          title: "На титульном листе, вероятно, есть номер страницы",
-          message: "В колонтитуле первой страницы найдено поле PAGE или явное число.",
-          recommendation: "Включить особый колонтитул для первой страницы и удалить номер с титульного листа."
-        });
-      } else if (!hasTitlePg) {
-        add({
-          severity: "warning",
-          rule: "TITLE_PAGE_DIFFERENT_FIRST",
-          title: "Не включён особый колонтитул первой страницы",
-          message: "В документе не найден признак w:titlePg. Номер может отображаться на титульном листе.",
-          recommendation: "В Word включить параметр «Особый колонтитул для первой страницы».",
-          confidence: "medium"
-        });
+      const first = parsed.sections[0];
+      const firstFooter = first.footerRefs.find(f => f.type === "first");
+      const titleRequirement = "На титульном листе номер страницы не печатается.";
+      if (!first.titlePageDifferentFirst) {
+        add({ severity: "warning", rule: "TITLE_PAGE_DIFFERENT_FIRST", title: "Проверьте колонтитул титульного листа",
+          requirement: titleRequirement, message: "В первом разделе не включён особый колонтитул первой страницы.",
+          recommendation: "Проверьте титульный лист в Word.", confidence: "medium" });
+      } else if (firstFooter?.pageAlignments.length) {
+        add({ severity: "critical", rule: "TITLE_PAGE_NUMBER", title: "На титульном листе найден номер страницы",
+          requirement: titleRequirement, message: "В действующем колонтитуле первой страницы найдено поле PAGE.",
+          recommendation: "Удалите номер из колонтитула титульного листа." });
+      } else if (firstFooter?.literalText) {
+        add({ severity: "manual", rule: "TITLE_PAGE_NUMBER_LITERAL", title: "Проверьте число на титульном листе",
+          requirement: titleRequirement, message: "В колонтитуле титульного листа найден числовой текст.", fragment: firstFooter.literalText,
+          recommendation: "Проверьте назначение числа в Word." });
       } else {
-        add({
-          severity: "ok",
-          rule: "TITLE_PAGE_NUMBER_ABSENT",
-          title: "Номер на титульном листе не обнаружен",
-          message: "Есть отдельный колонтитул первой страницы, в нём не найдено поле PAGE.",
-          recommendation: "Без действий."
-        });
+        add({ severity: "ok", rule: "TITLE_PAGE_NUMBER_ABSENT", title: "Номер на титульном листе не обнаружен",
+          requirement: titleRequirement, message: "В особом нижнем колонтитуле первой страницы номер не найден.", recommendation: "Без действий." });
       }
     }
 
@@ -2611,7 +2684,7 @@
         });
       } else if (missingFonts.length) {
         add({
-          severity: "info",
+          severity: "manual",
           rule: "FONT_FAMILY_INHERITED",
           title: "Шрифт части текста не удалось определить",
           message: "Часть значений не разрешена после обработки стилей или задана через тему Word. Соответствие этих фрагментов не проверено.",
@@ -2643,7 +2716,7 @@
         });
       } else if (missingSizes.length || !fontSizeRuns.length) {
         add({
-          severity: "info", rule: "FONT_SIZE_UNDETERMINED",
+          severity: "manual", rule: "FONT_SIZE_UNDETERMINED",
           title: "Размер части текста не удалось проверить",
           message: `Фрагментов с неопределённым размером: ${missingSizes.length}. Проверяемых фрагментов: ${fontSizeRuns.length - missingSizes.length}.`,
           recommendation: "Проверить размер текста в Word.", confidence: "low"
@@ -2797,7 +2870,7 @@
         });
       } else if (missingLine.length > main.length * 0.6) {
         add({
-          severity: "info",
+          severity: "manual",
           rule: "LINE_SPACING_INHERITED",
           title: "Интервал в основном тексте в основном задан наследованием",
           message: "В XML мало прямых значений межстрочного интервала; возможно они заданы стилями или шаблоном.",
@@ -2830,7 +2903,7 @@
         });
       } else if (unknownParagraphSpacing.length) {
         add({
-          severity: "info", rule: "PARAGRAPH_SPACING_UNDETERMINED",
+          severity: "manual", rule: "PARAGRAPH_SPACING_UNDETERMINED",
           title: "Интервалы части абзацев не удалось проверить",
           message: `Абзацев с неопределёнными интервалами: ${unknownParagraphSpacing.length}.`,
           examples: paragraphExamples(unknownParagraphSpacing),
@@ -3021,13 +3094,17 @@
         ["CHAPTER_1", "Глава или раздел 1", /^(?:глава\s+)?1\.?\s+/i],
         ["CHAPTER_2", "Глава или раздел 2", /^(?:глава\s+)?2\.?\s+/i],
         ["CONCLUSION", "Заключение", /^заключение$/i],
-        ["SOURCES", "Список использованных источников", /^(список использованных источников|список источников|библиографический список)$/i]
+        ["SOURCES", "Список источников", SOURCE_HEADING]
       ];
+      if (parsed.documentType?.key === "rmp") {
+        required.splice(4, 0, ["CHAPTER_3", "Глава или раздел 3", /^(?:глава\s+)?3\.?\s+/i]);
+      }
       const missing = required.filter(([, , regex]) => !has(regex));
       if (missing.length) {
         add({
           severity: "critical",
           rule: "REQUIRED_SECTIONS",
+          requirement: required.map(([, label]) => label).join(", ") + ".",
           title: "Не найдены обязательные структурные элементы",
           message: `Отсутствуют или нестандартно названы: ${missing.map(m => m[1]).join(", ")}.`,
           recommendation: "Проверить заголовки разделов и привести их к требованиям методички.",
@@ -3037,6 +3114,7 @@
         add({
           severity: "ok",
           rule: "REQUIRED_SECTIONS",
+          requirement: required.map(([, label]) => label).join(", ") + ".",
           title: "Обязательные разделы найдены",
           message: "Содержание, введение, главы, заключение и список источников присутствуют.",
           recommendation: "Без действий."
@@ -3087,104 +3165,85 @@
     }
 
     function checkReferencesAndSources(parsed, add) {
-      const sourceStart = findSourcesStartIndex(parsed.paragraphs);
-      const sourceParas = getSourcesTail(parsed.paragraphs);
-      const sourceItems = sourceParas.filter(isNumericListItem);
-      const sourceTailContent = sourceStart >= 0 ? getContentAfterSourcesHeading(parsed.paragraphs) : [];
-      const terminalNumericList = getTerminalNumericListIndexes(parsed.paragraphs);
-      const bodyBeforeSources = sourceStart >= 0 ? parsed.paragraphs.slice(0, sourceStart) : parsed.paragraphs;
-      const citationNumbers = [];
+      const { start, end, content, items } = parsed.bibliography;
+      const profile = PROFILES[parsed.documentType?.key || "unknown"];
+      const outside = start < 0 ? parsed.paragraphs : [...parsed.paragraphs.slice(0, start), ...parsed.paragraphs.slice(end)];
+      const citedAt = new Map();
       const invalidCitations = [];
-      bodyBeforeSources.filter(p => !p.isToc && !p.isTitlePage).forEach(p => {
+      for (const p of outside.filter(p => !p.isToc && !p.isTitlePage)) {
         const found = parseCitationNumbers(p.text);
-        found.numbers.forEach(number => citationNumbers.push(number));
+        for (const number of found.numbers) {
+          if (!citedAt.has(number)) citedAt.set(number, p);
+        }
         found.invalid.forEach(snippet => invalidCitations.push({ paragraphIndex: p.index, snippet }));
-      });
-      const uniqueCitations = Array.from(new Set(citationNumbers)).sort((a, b) => a - b);
-      const sourceNumbers = new Set(sourceItems.map(p => {
-        const text = p.hasNumbering && p.listLabel ? p.listLabel : p.text;
-        const match = String(text).match(/^\[?(\d+)/);
-        return match ? Number(match[1]) : null;
-      }).filter(number => Number.isSafeInteger(number) && number > 0));
+      }
+      const uniqueCitations = Array.from(citedAt.keys()).sort((a, b) => a - b);
+      const sourceNumbers = new Map();
+      const duplicates = new Map();
+      for (const p of items) {
+        const label = p.hasNumbering && p.listLabel ? p.listLabel : p.text;
+        const match = label.match(/^\[?(\d+)/);
+        if (!match) continue;
+        const number = Number(match[1]);
+        if (sourceNumbers.has(number)) duplicates.set(number, p);
+        else sourceNumbers.set(number, p);
+      }
 
-      if (sourceStart < 0) {
+      if (start < 0) {
         add({
-          severity: "critical",
-          rule: "SOURCES_SECTION_MISSING",
-          title: "Не найден список использованных источников",
-          message: "Раздел источников отсутствует или назван нестандартно.",
-          recommendation: "Добавить раздел «СПИСОК ИСПОЛЬЗОВАННЫХ ИСТОЧНИКОВ».",
-          confidence: "high"
+          severity: "critical", rule: "SOURCES_SECTION_MISSING", title: "Не найден раздел источников",
+          requirement: "В работе должен быть раздел со списком источников.",
+          message: "Заголовок библиографии в основном документе не распознан.",
+          recommendation: "Проверьте заголовок раздела, например «Список используемых источников»."
         });
       } else {
-        const nonTerminalAfterSources = sourceTailContent.filter(p => !terminalNumericList.has(p.index));
-        if (!sourceTailContent.length) {
+        const unnumbered = content.filter(p => !isNumericListItem(p));
+        add({
+          severity: !items.length ? "critical" : unnumbered.length ? "manual" : "ok",
+          rule: "SOURCES_NUMBERED_FINAL_LIST",
+          title: !items.length ? "Не найдены нумерованные источники" : unnumbered.length
+            ? "Проверьте границы записей библиографии" : "Источники оформлены нумерованным списком",
+          requirement: "Каждому источнику соответствует нумерованная запись.",
+          message: `Нумерованных записей: ${items.length}. Других текстовых абзацев в разделе: ${unnumbered.length}.`,
+          paragraphIndex: parsed.paragraphs[start].index,
+          examples: paragraphExamples(unnumbered),
+          recommendation: unnumbered.length ? "Проверьте, относятся ли эти абзацы к предыдущим записям." :
+            items.length ? "Без действий." : "Добавьте записи после заголовка библиографии."
+        });
+        if (profile.sources) {
+          const required = profile.minimumSeverity === "critical";
           add({
-            severity: "critical",
-            rule: "SOURCES_NUMBERED_FINAL_LIST",
-            title: "После заголовка источников нет нумерованного списка",
-            message: "Раздел «СПИСОК ИСПОЛЬЗОВАННЫХ ИСТОЧНИКОВ» найден, но после него нет содержательных пунктов списка.",
-            recommendation: "Оформить источники нумерованным списком и оставить его последним содержательным блоком документа.",
-            confidence: "high"
-          });
-        } else if (!sourceItems.length) {
-          add({
-            severity: "critical",
-            rule: "SOURCES_NUMBERED_FINAL_LIST",
-            title: "Список источников должен быть нумерованным",
-            message: "После заголовка источников есть текст, но он не распознан как нумерованный список.",
-            fragment: sampleFragments(sourceTailContent.slice(0, 4), p => p.text),
-            recommendation: "Оформить каждый источник нумерованным пунктом списка Word или вручную в виде «1. ...», «2. ...».",
-            confidence: "medium"
-          });
-        } else if (nonTerminalAfterSources.length) {
-          add({
-            severity: "warning",
-            rule: "SOURCES_NUMBERED_FINAL_LIST",
-            title: "Список источников должен быть последним блоком документа",
-            message: "После заголовка источников найдены абзацы, которые не входят в финальный нумерованный список. После списка источников допускаются только пустые строки.",
-            fragment: sampleFragments(nonTerminalAfterSources.slice(0, 4), p => p.text),
-            paragraphIndex: nonTerminalAfterSources[0].index,
-            section: nonTerminalAfterSources[0].section,
-            recommendation: "Удалить содержательный текст после списка источников или перенести его в нужный раздел до списка источников.",
-            confidence: "medium"
-          });
-        } else {
-          add({
-            severity: "ok",
-            rule: "SOURCES_NUMBERED_FINAL_LIST",
-            title: "Список источников оформлен финальным нумерованным списком",
-            message: "После заголовка источников найден нумерованный список, после него нет содержательного текста.",
-            recommendation: "Без действий.",
-            confidence: "medium"
+            severity: items.length < profile.sources ? profile.minimumSeverity : "ok", rule: "SOURCES_COUNT",
+            title: items.length < profile.sources ? "Источников меньше указанного в профиле числа" : "Количество источников соответствует профилю",
+            requirement: `${profile.label}: ${required ? "требуется" : "рекомендуется"} не менее ${profile.sources} источников.`,
+            message: `Найдено ${items.length} при ${required ? "обязательном" : "рекомендуемом"} минимуме ${profile.sources}.`,
+            paragraphIndex: parsed.paragraphs[start].index,
+            recommendation: items.length < profile.sources ? "Сверьте список с использованными материалами и требованиями преподавателя." : "Без действий."
           });
         }
       }
 
-      if (sourceStart >= 0 && sourceItems.length < MIN_SOURCE_COUNT) {
+      if (duplicates.size) {
+        add({ severity: "warning", rule: "SOURCES_DUPLICATE_NUMBERS", title: "Номер источника используется повторно",
+          requirement: "Номер ссылки должен указывать на одну запись.",
+          message: `Повторяющиеся номера: ${[...duplicates.keys()].join(", ")}.`,
+          examples: paragraphExamples([...duplicates.values()]), recommendation: "Исправьте нумерацию записей и связанных с ними ссылок." });
+      }
+      const unused = [...sourceNumbers.keys()].filter(n => !citedAt.has(n));
+      if (unused.length) {
         add({
-          severity: "critical",
-          rule: "SOURCES_COUNT",
-          title: `Источников меньше ${MIN_SOURCE_COUNT}`,
-          message: `Найдено позиций списка: ${sourceItems.length}.`,
-          fragment: sampleFragments(sourceItems.slice(0, 3), p => p.text),
-          recommendation: `Расширить список источников минимум до ${MIN_SOURCE_COUNT} позиций.`,
-          confidence: "medium"
-        });
-      } else if (sourceStart >= 0) {
-        add({
-          severity: "ok",
-          rule: "SOURCES_COUNT",
-          title: "Количество источников соответствует минимуму",
-          message: `Найдено позиций списка: ${sourceItems.length}.`,
-          recommendation: "Проверить качество и актуальность источников.",
-          confidence: "medium"
+          severity: invalidCitations.length ? "manual" : parsed.documentType?.key === "rmp" ? "info" : "warning", rule: "SOURCES_UNCITED", title: "Для части источников не найдены ссылки",
+          requirement: parsed.documentType?.key === "rmp" ? "В профиле РМП рекомендуется связывать источники с текстом." :
+            "Записи библиографии должны быть связаны с текстом работы.",
+          message: `Источники без распознанной ссылки: ${unused.join(", ")}.`,
+          examples: paragraphExamples(unused.map(n => sourceNumbers.get(n))),
+          recommendation: "Проверьте, где использован каждый из перечисленных источников."
         });
       }
-
       if (invalidCitations.length) {
         add({
-          severity: "warning", rule: "CITATIONS_SEQUENCE",
+          severity: "manual", rule: "CITATIONS_SEQUENCE",
+          requirement: "Номер или диапазон в квадратных скобках должен указывать на записи в библиографии.",
           title: "Часть номеров ссылок не удалось разобрать",
           message: "В ссылках обнаружены недопустимые номера или слишком большие диапазоны. Эти ссылки не включены в проверку соответствия источникам.",
           paragraphIndex: invalidCitations[0].paragraphIndex,
@@ -3193,31 +3252,44 @@
           recommendation: "Проверить числа и диапазоны в квадратных скобках.", confidence: "high"
         });
       }
-      if (!citationNumbers.length && !invalidCitations.length) {
+      if (thesisTypes.includes(parsed.documentType?.key)) {
+        const firstMentions = [...citedAt.keys()];
+        const outOfOrder = firstMentions.filter((n, i) => i > 0 && n < firstMentions[i - 1]);
+        if (outOfOrder.length) {
+          add({ severity: "warning", rule: "CITATIONS_FIRST_MENTION_ORDER", title: "Нарушен порядок первого упоминания источников",
+            requirement: "Номера присваиваются источникам по порядку первого упоминания.",
+            message: `Порядок первого появления: ${firstMentions.join(", ")}.`,
+            examples: paragraphExamples(outOfOrder.map(n => citedAt.get(n))), recommendation: "Согласуйте порядок ссылок и нумерацию списка." });
+        }
+      }
+      if (!uniqueCitations.length && !invalidCitations.length) {
         add({
           severity: "critical",
           rule: "CITATIONS_MISSING",
+          requirement: "Использованные источники указываются в тексте ссылками в квадратных скобках.",
           title: "Не найдены ссылки на источники вида [n]",
-          message: "В тексте до списка источников нет ссылок в квадратных скобках.",
+          message: "За пределами библиографии не найдены ссылки в квадратных скобках.",
           recommendation: "Добавить ссылки на источники в формате [1], [2, с. 67] и т. п.",
           confidence: "high"
         });
-      } else if (citationNumbers.length) {
-        const outOfRange = sourceStart >= 0 ? uniqueCitations.filter(n => !sourceNumbers.has(n)) : [];
-        const skipped = findSkippedNumbers(uniqueCitations);
-        if (outOfRange.length || skipped.length) {
+      } else if (uniqueCitations.length && start >= 0) {
+        const outOfRange = uniqueCitations.filter(n => !sourceNumbers.has(n));
+        if (outOfRange.length) {
           add({
             severity: "warning",
             rule: "CITATIONS_SEQUENCE",
-            title: "Нумерация ссылок требует проверки",
-            message: `Найдены ссылки: ${uniqueCitations.join(", ")}.${outOfRange.length ? " Нет соответствующих источников: " + outOfRange.join(", ") + "." : ""}${skipped.length ? " Пропуски: " + skipped.join(", ") + "." : ""}`,
+            title: "Для ссылок в тексте отсутствуют записи в списке",
+            requirement: "Каждая ссылка должна указывать на номер в библиографии.",
+            message: `Нет соответствующих источников: ${outOfRange.join(", ")}.`,
+            examples: paragraphExamples(outOfRange.map(n => citedAt.get(n))),
             recommendation: "Сверить номера ссылок с порядком списка источников.",
             confidence: "medium"
           });
-        } else if (!invalidCitations.length) {
+        } else if (!invalidCitations.length && !unused.length && !duplicates.size) {
           add({
             severity: "ok",
             rule: "CITATIONS_PRESENT",
+            requirement: "Номера ссылок в тексте и записей в библиографии должны соответствовать друг другу.",
             title: "Ссылки на источники найдены",
             message: `Уникальных ссылок: ${uniqueCitations.length}.`,
             recommendation: "Проверить, что каждая ссылка стоит рядом с заимствованной мыслью.",
@@ -3232,7 +3304,7 @@
       const invalid = [];
       for (const match of String(text || "").matchAll(/\[([^\]\n]+)\]/g)) {
         if (!/^\d/.test(match[1])) continue;
-        const content = match[1].replace(/[,;]\s*(?:с|c|стр)\.?\s*\d.*$/iu, "").trim();
+        const content = match[1].replace(/[,;]\s*(?:стр|с|c)\.?\s*\d+(?:\s*[-–—]\s*\d+)?/giu, "").trim();
         if (!/^\d+(?:\s*[,;–—-]\s*\d+)*$/u.test(content)) continue;
         const values = new Set();
         let valid = true;
@@ -3253,7 +3325,7 @@
 
     function checkNumbering(parsed, add) {
       const numericHeadings = parsed.paragraphs
-        .filter(p => isStructuralHeading(p) && !p.isSourceItem)
+        .filter(isStructuralHeading)
         .map(p => ({ p, match: paragraphHeadingText(p).match(/^(?:глава\s+)?(\d+(?:\.\d+)*)\.?\s+\S/) }))
         .filter(item => item.match)
         .map(item => ({ p: item.p, number: item.match[1], parts: item.match[1].split(".").map(Number) }));
@@ -3306,16 +3378,16 @@
     }
 
     function checkLists(parsed, add) {
-      const terminalNumericList = getTerminalNumericListIndexes(parsed.paragraphs);
-      const semicolonListIssues = analyzeSemicolonLists(parsed.paragraphs, terminalNumericList);
+      const sourceIndexes = new Set(parsed.bibliography.content.map(p => p.index));
+      const semicolonListIssues = analyzeSemicolonLists(parsed.paragraphs, sourceIndexes);
       const manual = parsed.paragraphs.filter(p => {
-        if (terminalNumericList.has(p.index)) return false;
+        if (sourceIndexes.has(p.index)) return false;
         if (!p.text || p.hasNumbering || !isListMarkerCheckCandidate(p)) return false;
         return /^(\d+[\.\)]|[A-Za-zА-Яа-яЁё][\).]|[-–—•])\s+\S/.test(p.text);
       });
 
       const invalidMarkers = parsed.paragraphs
-        .filter(p => isListMarkerCheckCandidate(p) && !terminalNumericList.has(p.index))
+        .filter(p => isListMarkerCheckCandidate(p) && !sourceIndexes.has(p.index))
         .map(p => ({ paragraph: p, marker: detectListMarker(p) }))
         .filter(item => item.marker && !item.marker.allowed);
 
@@ -3411,7 +3483,6 @@
       if (!p.text || p.isToc) return false;
       if (p.inTable) return false;
       if (["heading", "section", "figureCaption", "tableCaption"].includes(p.role)) return false;
-      if (isSourcesSection(p.section)) return false;
       return p.hasNumbering || looksLikeManualList(p.text);
     }
 
@@ -3419,8 +3490,8 @@
       return /^(\d+[\.\)]|[A-Za-zА-Яа-яЁё][\).]|[-–—•*+▪◦‒])\s+\S/.test(text || "");
     }
 
-    function analyzeSemicolonLists(paragraphs, terminalNumericList) {
-      const blocks = collectListBlocksForSemicolonRule(paragraphs, terminalNumericList);
+    function analyzeSemicolonLists(paragraphs, sourceIndexes) {
+      const blocks = collectListBlocksForSemicolonRule(paragraphs, sourceIndexes);
       const issues = [];
       blocks.forEach(block => {
         const contents = block.map(p => ({ paragraph: p, content: listItemContentText(p) }));
@@ -3447,7 +3518,7 @@
       return uniqueListStyleIssues(issues);
     }
 
-    function collectListBlocksForSemicolonRule(paragraphs, terminalNumericList) {
+    function collectListBlocksForSemicolonRule(paragraphs, sourceIndexes) {
       const blocks = [];
       let current = [];
       let currentKey = "";
@@ -3458,7 +3529,7 @@
       };
 
       paragraphs.forEach(p => {
-        if (!isSemicolonListItemCandidate(p, terminalNumericList)) {
+        if (!isSemicolonListItemCandidate(p, sourceIndexes)) {
           flush();
           return;
         }
@@ -3471,9 +3542,9 @@
       return blocks;
     }
 
-    function isSemicolonListItemCandidate(p, terminalNumericList) {
+    function isSemicolonListItemCandidate(p, sourceIndexes) {
       if (!p || !p.text || p.isToc || p.inTable) return false;
-      if (terminalNumericList.has(p.index) || isSourcesSection(p.section)) return false;
+      if (sourceIndexes.has(p.index)) return false;
       if (["heading", "section", "figureCaption", "tableCaption"].includes(p.role)) return false;
       return p.hasNumbering || looksLikeManualList(p.text);
     }
@@ -3548,55 +3619,40 @@
         .trim();
     }
 
-    function isSourcesSection(section) {
-      return /^(список использованных источников|список источников|библиографический список)$/i.test(normalizeHeading(section));
+    function isSourcesSection(text) {
+      return SOURCE_HEADING.test(normalizeHeading(text));
     }
 
-    function findSourcesStartIndex(paragraphs) {
-      return paragraphs.findIndex(p => isSourcesSection(p.text));
+    function isAppendixHeading(text) {
+      return /^приложени(?:е|я)(?:$|\s+(?:[а-яёa-z]|\d+)(?:$|[\s.:(–—-]))/iu.test(normalizeHeading(text));
     }
 
-    function getSourcesTail(paragraphs) {
-      const sourceStart = findSourcesStartIndex(paragraphs);
-      if (sourceStart < 0) {
-        const terminalNumericList = getTerminalNumericListIndexes(paragraphs);
-        return paragraphs.filter(p => terminalNumericList.has(p.index));
+    function locateBibliography(paragraphs) {
+      const start = paragraphs.findIndex(p => !p.inTable && !p.isTitlePage && !p.isToc && isSourcesSection(p.text));
+      let end = paragraphs.length;
+      if (start >= 0) {
+        for (let i = start + 1; i < paragraphs.length; i++) {
+          const p = paragraphs[i];
+          if (p.inTable) continue;
+          if (isAppendixHeading(p.text) || MAIN_SECTIONS.test(normalizeHeading(p.text)) ||
+              (p.outlineLevel === 0 && !isNumericListItem(p) && p.text)) {
+            end = i;
+            break;
+          }
+        }
       }
-      return paragraphs
-        .slice(sourceStart + 1)
-        .filter(p => p.text && !/^приложение(?:\s|$)/iu.test(p.text));
-    }
-
-    function getContentAfterSourcesHeading(paragraphs) {
-      const sourceStart = findSourcesStartIndex(paragraphs);
-      if (sourceStart < 0) return [];
-      return paragraphs
-        .slice(sourceStart + 1)
-        .filter(p => p.text && p.text.trim());
+      const content = start < 0 ? [] : paragraphs.slice(start + 1, end).filter(p => p.text);
+      return { start, end, content, items: content.filter(isNumericListItem) };
     }
 
     function isNumericListItem(p) {
-      return /^(\[?\d+\]?[\.\)]|\d+\s)/.test(p.text || "") || isDecimalNumbering(p);
+      return /^(?:\[\d+\]|\d+[.)]|\d+\s)/u.test(p.text || "") || isDecimalNumbering(p);
     }
 
     function isDecimalNumbering(p) {
       if (!p || !p.hasNumbering) return false;
       const format = (p.numbering && p.numbering.format || "").toLowerCase();
       return ["decimal", "decimalzero", "decimalenclosedcircle", "decimalfullwidth", "decimalhalfwidth"].includes(format);
-    }
-
-    function getTerminalNumericListIndexes(paragraphs) {
-      const indexes = new Set();
-      for (let i = paragraphs.length - 1; i >= 0; i--) {
-        const p = paragraphs[i];
-        if (!p.text || !p.text.trim()) continue;
-        if (isNumericListItem(p)) {
-          indexes.add(p.index);
-          continue;
-        }
-        break;
-      }
-      return indexes;
     }
 
     function checkImagesAndTables(parsed, add) {
@@ -3607,7 +3663,7 @@
           severity: "warning",
           rule: "IMAGES_MISSING",
           title: "В документе не найдены изображения",
-          message: "ВКР практико-ориентированной разработки обычно содержит скриншоты и иллюстрации.",
+          message: "Практико-ориентированная работа обычно содержит скриншоты и иллюстрации.",
           recommendation: "Добавить скриншоты интерфейса, схемы или иллюстрации результата.",
           confidence: "medium"
         });
@@ -3650,7 +3706,7 @@
           severity: "info",
           rule: "TABLES_MISSING",
           title: "Таблицы в документе не найдены",
-          message: "Для ВКР по разработке часто требуется таблица сравнения технологий или аналогов.",
+          message: "Для работы по разработке может потребоваться таблица сравнения технологий или аналогов.",
           recommendation: "Проверить наличие таблиц сравнения в главе 1.",
           confidence: "medium"
         });
@@ -3705,7 +3761,7 @@
         });
       } else if (unknownTables.length) {
         add({
-          severity: "info",
+          severity: "manual",
           rule: "TABLE_WIDTH_UNDETERMINED",
           title: "Ширину части таблиц не удалось определить",
           message: `Не найдены явные данные о ширине у таблиц: ${unknownTables.map(t => t.index).join(", ")}.`,
@@ -4072,7 +4128,7 @@
     }
 
     function collectFacts(parsed, file) {
-      const sourceCount = getSourcesTail(parsed.paragraphs).filter(isNumericListItem).length;
+      const sourceCount = parsed.bibliography.items.length;
       return {
         fileName: file.name,
         fileSize: formatBytes(file.size),
@@ -4084,7 +4140,7 @@
         sections: parsed.sections.length,
         headings: parsed.headings.length,
         tables: parsed.tables.length,
-        images: parsed.media.length,
+        images: parsed.media.images.length,
         imageParagraphs: parsed.paragraphs.filter(p => p.images).length,
         sources: sourceCount,
         chars: parsed.bodyText.length,
@@ -4099,9 +4155,7 @@
       els.exportMarkdownBtn.disabled = false;
       els.exportFormattingMarkdownBtn.disabled = false;
       els.exportReportBtn.disabled = false;
-      els.exportOptimizedDocxBtn.disabled = !state.parsed.media.length;
-      els.exportStrongOptimizedDocxBtn.disabled = !state.parsed.media.length;
-      els.exportPlaceholderDocxBtn.disabled = !state.parsed.media.length;
+      setOptimizationButtonsDisabled(false);
       els.fileMeta.innerHTML = `
         <div><strong>${escapeHtml(report.file.name)}</strong></div>
         <div>${formatBytes(report.file.size)}</div>
@@ -4109,27 +4163,18 @@
         <div id="optimizeStatus"></div>
       `;
       renderSummary();
-      renderIssues();
-      renderDocumentView();
-      renderStructure();
-      renderMarkdown();
-      renderRawXml();
+      switchTab(state.activeTab);
     }
 
     function renderSummary() {
       const c = state.report.counts;
       const facts = state.report.facts;
-      const documentType = state.report.documentType || {
-        label: "Тип документа не определен (только универсальные правила проверки)",
-        note: "Проверяется по содержанию титульного листа"
-      };
-      els.documentTypeBanner.innerHTML = `
-        <strong>Тип документа: ${escapeHtml(documentType.label)}</strong>
-        <span>${escapeHtml(documentType.note || "Проверяется по содержанию титульного листа")}</span>
-      `;
+      const profile = state.report.documentType;
+      els.documentTypeBanner.textContent = `${profile.label} · Версия правил ${profile.version}. ${profile.note}.`;
       const metrics = [
         ["Критично", c.critical, "critical"],
         ["Исправить", c.warning, "warning"],
+        ["Проверить вручную", c.manual, "manual"],
         ["Рекомендации", c.info, "info"],
         ["OK", c.ok, "ok"],
         ["Абзацев", facts.paragraphs, ""]
@@ -4151,16 +4196,14 @@
         if (state.activeSeverity !== "all" && issue.severity !== state.activeSeverity) return false;
         return matchesIssueSearch(issue);
       });
-      const appliedTypeSpecific = report.issues.filter(issue => issue.documentTypes && issue.documentTypes.length).length;
-
-      els.issueStatus.textContent = `Показано ${filtered.length} из ${report.issues.length}. Правил для текущего типа документа применено: ${appliedTypeSpecific}. Универсальные правила применяются всегда.`;
+      els.issueStatus.textContent = `Показано результатов: ${filtered.length} из ${report.issues.length}.`;
 
       els.issueList.innerHTML = filtered.map(renderIssueCard).join("");
     }
 
     function matchesIssueSearch(issue) {
       if (!state.search) return true;
-      const hay = `${issue.title} ${issue.message} ${issue.recommendation} ${issue.fragment} ${issue.rule} ${issue.section} ${issue.documentTypeLabels || ""}`.toLowerCase();
+      const hay = `${issue.title} ${issue.requirement || ""} ${issue.message} ${issue.recommendation} ${issue.fragment} ${issue.rule} ${issue.section} ${issue.documentTypeLabels || ""}`.toLowerCase();
       return hay.includes(state.search);
     }
 
@@ -4183,6 +4226,7 @@
                 ${issue.paragraphIndex ? `<span>абзац ${issue.paragraphIndex}</span>` : ""}
                 ${issue.section ? `<span>${escapeHtml(shorten(issue.section, 80))}</span>` : ""}
               </div>
+              ${issue.requirement ? `<p><strong>Требование</strong> · ${escapeHtml(issue.requirement)}</p>` : ""}
               <p>${escapeHtml(issue.message)}</p>
               ${issue.fragment ? `<div class="fragment">${escapeHtml(issue.fragment)}</div>` : ""}
               <div class="issue-recommendation">
@@ -4206,6 +4250,7 @@
             ${issue.paragraphIndex ? `<span>абзац ${issue.paragraphIndex}</span>` : ""}
             ${issue.section ? `<span>${escapeHtml(shorten(issue.section, 80))}</span>` : ""}
           </div>
+          ${issue.requirement ? `<p><strong>Требование</strong> · ${escapeHtml(issue.requirement)}</p>` : ""}
           <p>${escapeHtml(issue.message)}</p>
           ${issue.fragment ? `<div class="fragment">${escapeHtml(issue.fragment)}</div>` : ""}
           <div class="issue-recommendation">
@@ -4251,7 +4296,7 @@
 
     function renderIssueDocumentTypeBadge(issue) {
       if (!issue.documentTypeLabels) return "";
-      return `<span class="badge type">${escapeHtml(issue.documentTypeLabels)}</span>`;
+      return `<span class="badge type" title="${escapeAttr(issue.documentTypeLabels)}">${escapeHtml(state.report.documentType.label)}</span>`;
     }
 
     function isNavigableIssue(issue) {
@@ -4357,7 +4402,7 @@
     }
 
     function severityRank(severity) {
-      return { critical: 3, warning: 2, info: 1, ok: 0 }[severity] || 0;
+      return { critical: 4, warning: 3, manual: 2, info: 1, ok: 0 }[severity] || 0;
     }
 
     function sortIssueEntriesBySeverity(entries) {
@@ -4473,6 +4518,31 @@
 
       els.documentViewer.innerHTML = pages.map(page => renderDocumentPage(page, issueMap)).join("");
       renderDocumentInspector();
+      if (state.parsed.previewError) els.documentStatus.textContent += " " + state.parsed.previewError;
+      prepareDocumentImages(state.parsed);
+    }
+
+    function prepareDocumentImages(parsed) {
+      if (!parsed.media.images.length || parsed.previewPromise) return parsed.previewPromise;
+      parsed.previewPromise = attachParagraphImageSources(parsed.paragraphs, parsed.zip).then(urls => {
+        parsed.imageObjectUrls = urls;
+        if (state.parsed !== parsed) {
+          releaseParsedResources(parsed);
+          return;
+        }
+        if (state.activeTab !== "document") return;
+        els.documentViewer.querySelectorAll("[data-preview-paragraph]").forEach(slot => {
+          const paragraph = parsed.paragraphs[Number(slot.dataset.previewParagraph) - 1];
+          slot.innerHTML = renderDocumentImages(paragraph);
+        });
+      }).catch(error => {
+        parsed.paragraphs.forEach(p => { p.imageObjects = []; });
+        parsed.previewError = `Не удалось показать изображения: ${error.message}`;
+        if (state.parsed === parsed && state.activeTab === "document") {
+          els.documentStatus.textContent += " " + parsed.previewError;
+        }
+      });
+      return parsed.previewPromise;
     }
 
     function buildDocumentPages(paragraphs, issueMap) {
@@ -4556,7 +4626,7 @@
           <div class="document-paragraph-number">${paragraph.index}</div>
           <div class="document-paragraph-body">
             ${renderParagraphTextBlock(paragraph, sortedEntries)}
-            ${renderDocumentImages(paragraph)}
+            ${paragraph.imageRefs.length ? `<div data-preview-paragraph="${paragraph.index}">${renderDocumentImages(paragraph)}</div>` : renderDocumentImages(paragraph)}
             ${sortedEntries.length ? `<div class="document-issue-chips">${sortedEntries.map(entry => renderDocumentIssueChip(entry, activeEntry)).join("")}</div>` : ""}
           </div>
         </div>
@@ -4575,7 +4645,7 @@
     }
 
     function renderParagraphText(paragraph, entries) {
-      const hasRenderedImages = paragraph.imageObjects && paragraph.imageObjects.length;
+      const hasRenderedImages = paragraph.imageRefs.length > 0;
       const text = (rawParagraphText(paragraph).trim() || paragraph.text || (hasRenderedImages ? "" : (paragraph.images ? "[изображение]" : "[пустой абзац]")));
       if (!text) return "";
       const activeEntry = entries.find(entry =>
@@ -4747,6 +4817,7 @@
           <span>уверенность: ${confidenceLabel(activeIssue.confidence)}</span>
         </div>
         ${section ? `<p><strong>Раздел:</strong> ${escapeHtml(shorten(section, 120))}</p>` : ""}
+        ${activeIssue.requirement ? `<p><strong>Требование</strong> · ${escapeHtml(activeIssue.requirement)}</p>` : ""}
         <p>${escapeHtml(activeIssue.message)}</p>
         ${fragment ? `<div class="fragment">${escapeHtml(fragment)}</div>` : ""}
         <p><strong>Как исправить:</strong> ${escapeHtml(activeIssue.recommendation)}</p>
@@ -4780,11 +4851,17 @@
       `;
     }
 
+    function getReportMarkdown(variant) {
+      const withFormatting = variant === "formatting";
+      const field = withFormatting ? "aiFormattingMarkdown" : "aiMarkdown";
+      if (state.report[field] == null) {
+        state.report[field] = buildAiMarkdown(state.parsed, state.report, { includeFormattingData: withFormatting });
+      }
+      return state.report[field];
+    }
+
     function renderMarkdown() {
-      if (!state.report) return;
-      els.aiMarkdown.value = els.markdownVariantSelect.value === "formatting"
-        ? state.report.aiFormattingMarkdown
-        : state.report.aiMarkdown;
+      if (state.report) els.aiMarkdown.value = getReportMarkdown(els.markdownVariantSelect.value);
     }
 
     function renderRawXml() {
@@ -4801,12 +4878,15 @@
     }
 
     function switchTab(name) {
+      state.activeTab = name;
       document.querySelectorAll(".tab").forEach(tab => {
         tab.setAttribute("aria-selected", String(tab.dataset.tab === name));
       });
       document.querySelectorAll(".tab-panel").forEach(panel => panel.classList.add("hidden"));
       document.getElementById(`tab-${name}`).classList.remove("hidden");
-      if (name === "document") renderDocumentView();
+      if (!state.report) return;
+      const render = { issues: renderIssues, document: renderDocumentView, structure: renderStructure, markdown: renderMarkdown, raw: renderRawXml };
+      render[name]();
     }
 
     async function exportOptimizedDocx(presetName = "normal") {
@@ -4822,7 +4902,7 @@
       showOptimizationStatus(`<span class="loader"></span>${escapeHtml(preset.progress)}`);
 
       try {
-        const result = await optimizeDocxImages(parsed.zip, preset);
+        const result = await optimizeDocxImages(parsed.zip, preset, parsed.media.images);
         if (!isCurrent()) return;
         if (!result.replacements.size) {
           showOptimizationStatus("Изображения уже достаточно лёгкие или используют неподдерживаемый формат.", "muted");
@@ -4846,23 +4926,23 @@
       } finally {
         if (isCurrent()) {
           activeButton.textContent = originalText;
-          setOptimizationButtonsDisabled(!state.report || !parsed.media.length);
+          setOptimizationButtonsDisabled(false);
         }
       }
     }
 
     async function exportPlaceholderDocx() {
-      if (!state.file || !state.parsed || !state.parsed.media.length) return;
+      if (!state.file || !state.parsed || !hasPlaceholderMedia(state.parsed.media)) return;
       const { file, parsed, loadToken } = state;
       const isCurrent = () => state.loadToken === loadToken && state.parsed === parsed;
 
       const originalText = els.exportPlaceholderDocxBtn.textContent;
       setOptimizationButtonsDisabled(true);
       els.exportPlaceholderDocxBtn.textContent = "Готовлю...";
-      showOptimizationStatus(`<span class="loader"></span>Заменяю все изображения одной заглушкой...`);
+      showOptimizationStatus(`<span class="loader"></span>Заменяю изображения, аудио и видео...`);
 
       try {
-        const result = await buildPlaceholderDocxBlob(parsed.zip);
+        const result = await buildPlaceholderDocxBlob(parsed.zip, parsed.media);
         if (!isCurrent()) return;
         const savedBytes = Math.max(0, file.size - result.blob.size);
         downloadBlob(
@@ -4871,7 +4951,7 @@
         );
         showOptimizationStatus(
           `Готово: ${formatBytes(file.size)} → ${formatBytes(result.blob.size)}, сэкономлено ${formatBytes(savedBytes)}. ` +
-          `Изображений перенаправлено на одну заглушку: ${result.replacedCount}.`,
+          `Заменено изображений: ${result.images}. Меток «Аудио»: ${result.audio}, «Видео»: ${result.video}. Удалено медиафайлов аудио и видео: ${parsed.media.playback.size}.`,
           "ok"
         );
       } catch (error) {
@@ -4879,15 +4959,20 @@
       } finally {
         if (isCurrent()) {
           els.exportPlaceholderDocxBtn.textContent = originalText;
-          setOptimizationButtonsDisabled(!state.report || !parsed.media.length);
+          setOptimizationButtonsDisabled(false);
         }
       }
     }
 
-    function setOptimizationButtonsDisabled(disabled) {
-      els.exportOptimizedDocxBtn.disabled = disabled;
-      els.exportStrongOptimizedDocxBtn.disabled = disabled;
-      els.exportPlaceholderDocxBtn.disabled = disabled;
+    function hasPlaceholderMedia(media) {
+      return media.images.length > 0 || media.playback.size > 0 || media.markers.size > 0;
+    }
+
+    function setOptimizationButtonsDisabled(busy) {
+      const media = state.parsed?.media;
+      els.exportOptimizedDocxBtn.disabled = busy || !media?.images.length;
+      els.exportStrongOptimizedDocxBtn.disabled = els.exportOptimizedDocxBtn.disabled;
+      els.exportPlaceholderDocxBtn.disabled = busy || !media || !hasPlaceholderMedia(media);
     }
 
     function showOptimizationStatus(html, tone = "muted") {
@@ -4901,10 +4986,10 @@
       status.innerHTML = `<span style="color: ${color};">${html}</span>`;
     }
 
-    async function optimizeDocxImages(zip, options) {
+    async function optimizeDocxImages(zip, options, imageParts) {
       const replacements = new Map();
       const usedNames = new Set(zip.list());
-      const media = zip.list().filter(isOptimizableMediaName);
+      const media = imageParts.filter(isOptimizableMediaName);
       let optimizedCount = 0;
       let skippedCount = 0;
 
@@ -5063,28 +5148,275 @@
       return true;
     }
 
-    async function buildPlaceholderDocxBlob(zip) {
-      const media = zip.list().filter(name => name.startsWith("word/media/"));
-      const placeholderName = uniqueMediaName(PLACEHOLDER_MEDIA_NAME, "png", new Set(zip.list()));
-      const placeholderBytes = await createPlaceholderPngBytes();
-      const replacements = new Map();
+    function playbackType(name, mime = "") {
+      if (/^audio\//i.test(mime)) return "audio";
+      if (/^video\//i.test(mime)) return "video";
+      if (mime && !/^(application\/(?:octet-stream|ogg|mp4|vnd\.ms-office\.oleobject)|binary\/octet-stream)$/i.test(mime)) return "";
+      const ext = extensionOf(name);
+      if (/^(mp3|wav|wma|m4a|aac|ogg|oga|opus|flac|aif|aiff|mid|midi|amr|weba)$/.test(ext)) return "audio";
+      if (/^(mp4|m4v|avi|mov|wmv|mpg|mpeg|mkv|webm|ogv|asf|3gp|flv)$/.test(ext)) return "video";
+      return "";
+    }
 
-      media.forEach(name => {
-        replacements.set(name, {
-          oldName: name,
-          newName: placeholderName,
-          bytes: placeholderBytes,
-          mime: "image/png",
-          originalSize: 0,
-          optimizedSize: placeholderBytes.length
-        });
-      });
-
-      return {
-        blob: await buildOptimizedDocxBlob(zip, replacements),
-        replacedCount: media.length,
-        placeholderName
+    // Word's "Insert as object" can put any file in a Package OLE container named oleObjectN.bin.
+    // Read only the filename from the root Ole10Native stream; leave other OLE objects untouched.
+    function olePackageFilename(bytes) {
+      if (bytes.length < 512) return "";
+      const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      const u32 = offset => view.getUint32(offset, true);
+      const u16 = offset => view.getUint16(offset, true);
+      if (u32(0) !== 0xe011cfd0 || u32(4) !== 0xe11ab1a1 || u16(28) !== 0xfffe) return "";
+      const shift = u16(30);
+      if (![9, 12].includes(shift) || u16(32) !== 6) return "";
+      const size = 2 ** shift;
+      const sectors = Math.floor(bytes.length / size) - 1;
+      const fatCount = u32(44);
+      if (!fatCount || fatCount > sectors) return "";
+      const offsetOf = sector => (sector + 1) * size;
+      const fat = [];
+      const readFatIds = (offset, count) => {
+        for (let i = 0; i < count && fat.length < fatCount; i++) {
+          const sector = u32(offset + i * 4);
+          if (sector < sectors) fat.push(sector);
+        }
       };
+      readFatIds(76, 109);
+      const visited = new Set();
+      let difat = u32(68);
+      while (fat.length < fatCount && difat < sectors && !visited.has(difat)) {
+        visited.add(difat);
+        readFatIds(offsetOf(difat), size / 4 - 1);
+        difat = u32(offsetOf(difat) + size - 4);
+      }
+      if (fat.length !== fatCount) return "";
+      function chain(start, limit) {
+        const ids = [];
+        const seen = new Set();
+        for (let id = start; id < sectors && ids.length < limit && !seen.has(id);) {
+          seen.add(id);
+          ids.push(id);
+          const fatSector = fat[Math.floor(id / (size / 4))];
+          if (fatSector === undefined) break;
+          id = u32(offsetOf(fatSector) + id * 4 % size);
+        }
+        return ids;
+      }
+      const directory = chain(u32(48), sectors);
+      if (!directory.length) return "";
+      const root = offsetOf(directory[0]);
+      if (bytes[root + 66] !== 5) return "";
+      const pending = [u32(root + 76)];
+      const seen = new Set();
+      while (pending.length) {
+        const id = pending.pop();
+        if (id >= directory.length * (size / 128) || seen.has(id)) continue;
+        seen.add(id);
+        const dir = offsetOf(directory[Math.floor(id / (size / 128))]) + id * 128 % size;
+        pending.push(u32(dir + 68), u32(dir + 72));
+        if (bytes[dir + 66] !== 2 || u16(dir + 64) !== 26) continue;
+        const name = new TextDecoder("utf-16le").decode(bytes.subarray(dir, dir + 24));
+        if (name.toLowerCase() !== "\x01ole10native") continue;
+        const start = u32(dir + 116), streamSize = u32(dir + 120);
+        const prefix = new Uint8Array(Math.min(streamSize, 4096));
+        let written = 0;
+        function take(offset, length) {
+          const n = Math.min(length, prefix.length - written);
+          prefix.set(bytes.subarray(offset, offset + n), written);
+          written += n;
+        }
+        if (streamSize >= 4096) {
+          for (const sid of chain(start, Math.ceil(prefix.length / size))) take(offsetOf(sid), size);
+        } else {
+          const rootChain = chain(u32(root + 116), Math.ceil(u32(root + 120) / size));
+          const miniFat = chain(u32(60), u32(64));
+          const used = new Set();
+          for (let sid = start; written < prefix.length && !used.has(sid);) {
+            used.add(sid);
+            const backing = rootChain[Math.floor(sid * 64 / size)];
+            const table = miniFat[Math.floor(sid * 4 / size)];
+            if (backing === undefined || table === undefined) break;
+            take(offsetOf(backing) + sid * 64 % size, 64);
+            sid = u32(offsetOf(table) + sid * 4 % size);
+          }
+        }
+        if (written < 7 || prefix[4] !== 2 || prefix[5] !== 0) return "";
+        const end = prefix.subarray(0, written).indexOf(0, 6);
+        return end < 0 ? "" : new TextDecoder("windows-1252").decode(prefix.subarray(6, end));
+      }
+      return "";
+    }
+
+    function mediaElementType(node) {
+      if (node.namespaceURI === "http://schemas.openxmlformats.org/drawingml/2006/main") {
+        if (["audioFile", "wavAudioFile", "snd"].includes(node.localName)) return "audio";
+        if (node.localName === "videoFile" || node.localName === "quickTimeFile") return "video";
+      }
+      if (node.namespaceURI === W_NS && node.localName === "movie") return "video";
+      if (node.localName === "webVideoPr" && node.namespaceURI === "http://schemas.microsoft.com/office/word/2012/wordprocessingDrawing") return "video";
+      return "";
+    }
+
+    function resolveMediaTarget(baseDir, target, exists) {
+      const path = resolveZipTarget(baseDir, target);
+      if (path.includes("%") && !exists(path)) {
+        try {
+          const decoded = decodeURI(path);
+          if (exists(decoded)) return decoded;
+        } catch { /* The ZIP entry may contain a literal percent sign. */ }
+      }
+      return path;
+    }
+
+    function relationshipOwner(name) {
+      return name.replace(/(^|\/)_rels\//, "$1").replace(/\.rels$/, "");
+    }
+
+    async function collectDocumentMedia(zip, documentXml, documentText) {
+      const parts = zip.list();
+      const defaults = new Map();
+      const overrides = new Map();
+      if (zip.has("[Content_Types].xml")) {
+        const types = parseXml(await zip.text("[Content_Types].xml"), "[Content_Types].xml");
+        for (const node of Array.from(types.getElementsByTagNameNS(CT_NS, "Default"))) {
+          defaults.set(node.getAttribute("Extension").toLowerCase(), node.getAttribute("ContentType"));
+        }
+        for (const node of Array.from(types.getElementsByTagNameNS(CT_NS, "Override"))) {
+          overrides.set(node.getAttribute("PartName").replace(/^\//, ""), node.getAttribute("ContentType"));
+        }
+      }
+      const mimeOf = name => overrides.get(name) || defaults.get(extensionOf(name)) || "";
+      const playback = new Map();
+      const markers = new Map();
+      const links = new Map();
+      const imageTargets = new Set();
+      const otherTargets = new Set();
+      for (const name of parts.filter(p => p.startsWith("word/") && !p.endsWith("/"))) {
+        const kind = playbackType(name, mimeOf(name));
+        if (kind) playback.set(name, kind);
+      }
+      for (const name of parts.filter(p => p.endsWith(".rels"))) {
+        const doc = parseXml(await zip.text(name), name);
+        const owner = relationshipOwner(name);
+        const byId = new Map();
+        for (const rel of Array.from(doc.getElementsByTagNameNS(PK_REL_NS, "Relationship"))) {
+          const role = (rel.getAttribute("Type") || "").split("/").pop();
+          if ((rel.getAttribute("TargetMode") || "").toLowerCase() === "external") {
+            if (["audio", "video", "movie"].includes(role)) {
+              if (!markers.has(owner)) markers.set(owner, new Map());
+              markers.get(owner).set(rel.getAttribute("Id"), role === "audio" ? "audio" : "video");
+            }
+            continue;
+          }
+          const target = resolveMediaTarget(relationshipBaseDir(name), rel.getAttribute("Target"), path => zip.has(path));
+          if (!zip.has(target)) continue;
+          byId.set(rel.getAttribute("Id"), target);
+          (role === "image" ? imageTargets : otherTargets).add(target);
+          if (role === "audio") playback.set(target, "audio");
+          if (role === "video" || role === "movie") playback.set(target, "video");
+        }
+        links.set(owner, byId);
+      }
+
+      // Some Word objects describe the type only in the story XML, while their part is a generic .bin.
+      for (const name of parts.filter(p => /^word\/(?:glossary\/)?(?:document|header[^/]*|footer[^/]*|footnotes|endnotes|comments)\.xml$/i.test(p))) {
+        const main = name === "word/document.xml" && documentXml;
+        const text = main ? documentText : await zip.text(name);
+        if (!/(?:webVideoPr|audioFile|wavAudioFile|videoFile|quickTimeFile|:snd\b|:movie\b|OLEObject|objectEmbed)/.test(text)) continue;
+        const doc = main || parseXml(text, name);
+        const byId = links.get(name);
+        for (const node of Array.from(doc.getElementsByTagName("*"))) {
+          const kind = mediaElementType(node);
+          const isOle = (node.localName === "OLEObject" && node.namespaceURI === "urn:schemas-microsoft-com:office:office") ||
+            (node.localName === "objectEmbed" && node.namespaceURI === W_NS);
+          if (!kind && !isOle) continue;
+          const id = ["id", "embed", "link"].map(key => node.getAttributeNS(R_NS, key)).find(Boolean);
+          const target = byId?.get(id);
+          if (kind) {
+            if (target) playback.set(target, kind);
+            if (!markers.has(name)) markers.set(name, new Map());
+            if (id) markers.get(name).set(id, kind);
+          } else if (target && !playback.has(target)) {
+            const progId = node.getAttribute("ProgID") || node.getAttribute("ProgId") || node.getAttribute("progId") || attr(node, "progId") || "";
+            if (/^(?:AVIFile|MPEGFile|QuickTime\.Movie)(?:\.|$)/i.test(progId)) playback.set(target, "video");
+            else if (/^(?:SoundRec|SoundRecorder|WaveSound|AudioCD)(?:\.|$)/i.test(progId)) playback.set(target, "audio");
+            else if (/^Package(?:\.|$)/i.test(progId)) {
+              const type = playbackType(olePackageFilename(await zip.bytes(target)));
+              if (type) playback.set(target, type);
+            }
+          }
+        }
+      }
+      for (const [owner, byId] of links) {
+        for (const [id, target] of byId) {
+          if (!playback.has(target)) continue;
+          if (!markers.has(owner)) markers.set(owner, new Map());
+          markers.get(owner).set(id, playback.get(target));
+        }
+      }
+      const images = parts.filter(name => {
+        if (!name.startsWith("word/media/") || name.endsWith("/") || playback.has(name) || otherTargets.has(name)) return false;
+        const mime = mimeOf(name);
+        if (mime && mime !== "application/octet-stream") return /^image\//i.test(mime);
+        return imageTargets.has(name) || Boolean(imageMimeFromName(name));
+      });
+      return { images, playback, markers };
+    }
+
+    async function buildPlaceholderDocxBlob(zip, inventory) {
+      const media = inventory || await collectDocumentMedia(zip);
+      const replacements = new Map();
+      if (media.images.length) {
+        const newName = uniqueMediaName(PLACEHOLDER_MEDIA_NAME, "png", new Set(zip.list()));
+        const bytes = await createPlaceholderPngBytes();
+        for (const name of media.images) replacements.set(name, { oldName: name, newName, bytes, mime: "image/png" });
+      }
+      const counts = { images: media.images.length, audio: 0, video: 0 };
+      const changes = new Map();
+      for (const [name, ids] of media.markers) {
+        if (!name.endsWith(".xml") || !zip.has(name)) continue;
+        const original = await zip.text(name);
+        const updated = replacePlaybackObjects(original, name, ids, counts);
+        if (updated !== original) changes.set(name, encodeUtf8(updated));
+      }
+      const blob = await buildOptimizedDocxBlob(zip, replacements, { removed: media.playback, markers: media.markers, textOverrides: changes });
+      return { blob, ...counts };
+    }
+
+    function replacePlaybackObjects(text, name, ids, counts) {
+      const doc = parseXml(text, name);
+      const objects = new Map();
+      for (const node of Array.from(doc.getElementsByTagName("*"))) {
+        let kind = mediaElementType(node);
+        for (const attribute of Array.from(node.attributes)) {
+          if (attribute.namespaceURI === R_NS && ids.has(attribute.value)) kind = ids.get(attribute.value);
+        }
+        if (!kind) continue;
+        let object = node;
+        while (object.parentNode && !(object.parentNode.namespaceURI === W_NS &&
+          ["r", "p"].includes(object.parentNode.localName))) object = object.parentNode;
+        if (!object.parentNode) {
+          throw new Error(`Не удалось определить место для метки медиа в ${name}.`);
+        }
+        if (!objects.has(object)) objects.set(object, new Set());
+        objects.get(object).add(kind);
+      }
+      for (const [object, kinds] of objects) {
+        const label = doc.createElementNS(W_NS, "w:t");
+        label.textContent = [...kinds].map(kind => kind === "audio" ? "[Аудио]" : "[Видео]").join(" ");
+        const parent = object.parentNode;
+        if (parent.localName === "r") {
+          parent.replaceChild(label, object);
+        } else {
+          const run = doc.createElementNS(W_NS, "w:r");
+          run.appendChild(label);
+          if (object.namespaceURI === W_NS && object.localName === "hyperlink") {
+            while (object.firstChild) parent.insertBefore(object.firstChild, object);
+          }
+          parent.replaceChild(run, object);
+        }
+        for (const kind of kinds) counts[kind]++;
+      }
+      return objects.size ? new XMLSerializer().serializeToString(doc) : text;
     }
 
     async function createPlaceholderPngBytes() {
@@ -5118,18 +5450,17 @@
       return bytes;
     }
 
-    async function buildOptimizedDocxBlob(zip, replacements) {
-      const textOverrides = new Map();
+    async function buildOptimizedDocxBlob(zip, replacements, { removed = new Set(), markers = new Map(), textOverrides = new Map() } = {}) {
       const renamed = new Map(
         Array.from(replacements.values())
           .filter(replacement => replacement.oldName !== replacement.newName)
           .map(replacement => [replacement.oldName, replacement.newName])
       );
 
-      if (renamed.size) {
+      if (renamed.size || removed.size || markers.size) {
         for (const name of zip.list().filter(entryName => entryName.endsWith(".rels"))) {
           const originalText = await zip.text(name);
-          const updatedText = updateRelationshipsXml(originalText, name, renamed);
+          const updatedText = updateRelationshipsXml(originalText, name, renamed, removed, markers.get(relationshipOwner(name)));
           if (updatedText !== originalText) {
             textOverrides.set(name, encodeUtf8(updatedText));
           }
@@ -5137,25 +5468,35 @@
 
         if (zip.has("[Content_Types].xml")) {
           const originalText = await zip.text("[Content_Types].xml");
-          const updatedText = updateContentTypesXml(originalText, replacements);
+          const updatedText = updateContentTypesXml(originalText, replacements, removed);
           if (updatedText !== originalText) {
             textOverrides.set("[Content_Types].xml", encodeUtf8(updatedText));
           }
         }
       }
 
-      return writeZip(zip, replacements, textOverrides);
+      return writeZip(zip, replacements, textOverrides, removed);
     }
 
-    function updateRelationshipsXml(text, relsName, renamed) {
+    function updateRelationshipsXml(text, relsName, renamed, removed, markerIds) {
       const doc = parseXml(text, relsName);
       const baseDir = relationshipBaseDir(relsName);
       let changed = false;
 
       Array.from(doc.getElementsByTagNameNS(PK_REL_NS, "Relationship")).forEach(rel => {
+        if (markerIds?.has(rel.getAttribute("Id"))) {
+          rel.parentNode.removeChild(rel);
+          changed = true;
+          return;
+        }
         if ((rel.getAttribute("TargetMode") || "").toLowerCase() === "external") return;
         const target = rel.getAttribute("Target") || "";
-        const resolved = resolveZipTarget(baseDir, target);
+        const resolved = resolveMediaTarget(baseDir, target, path => removed.has(path) || renamed.has(path));
+        if (removed.has(resolved)) {
+          rel.parentNode.removeChild(rel);
+          changed = true;
+          return;
+        }
         const newName = renamed.get(resolved);
         if (!newName) return;
         rel.setAttribute("Target", relativeZipTarget(baseDir, newName));
@@ -5165,7 +5506,7 @@
       return changed ? new XMLSerializer().serializeToString(doc) : text;
     }
 
-    function updateContentTypesXml(text, replacements) {
+    function updateContentTypesXml(text, replacements, removed) {
       const doc = parseXml(text, "[Content_Types].xml");
       const root = doc.documentElement;
       const replacementValues = Array.from(replacements.values());
@@ -5173,7 +5514,12 @@
       let changed = false;
 
       Array.from(doc.getElementsByTagNameNS(CT_NS, "Override")).forEach(node => {
-        const partName = (node.getAttribute("PartName") || "").replace(/^\//, "");
+        const partName = resolveMediaTarget("", node.getAttribute("PartName") || "", path => removed.has(path) || replacementByOldName.has(path));
+        if (removed.has(partName)) {
+          node.parentNode.removeChild(node);
+          changed = true;
+          return;
+        }
         const replacement = replacementByOldName.get(partName);
         if (!replacement) return;
         if (replacement.newName === replacement.oldName) {
@@ -5206,12 +5552,13 @@
       return changed ? new XMLSerializer().serializeToString(doc) : text;
     }
 
-    async function writeZip(sourceZip, replacements, textOverrides) {
+    async function writeZip(sourceZip, replacements, textOverrides, removed = new Set()) {
       const entries = [];
       const addedNames = new Set();
       const names = sourceZip.list();
 
       for (const name of names) {
+        if (removed.has(name) || (name.endsWith(".rels") && removed.has(relationshipOwner(name)))) continue;
         const replacement = replacements.get(name);
         if (replacement && replacement.newName !== name) continue;
 
@@ -5460,7 +5807,7 @@
       lines.push("- Автоматические номера Word раскрыты перед текстом пунктов и заголовков.");
       if (includeFormattingData) {
         lines.push("- `[АБЗАЦ N]` связывает текст с данными оформления; это технический адрес, не авторский номер. Маркер без текста обозначает пустой абзац или абзац с объектом.");
-        lines.push("- Отдельный блок ДАННЫХ ОФОРМЛЕНИЯ содержит сведения об исходном DOCX. Используйте их для проверки по спецификации, но не считайте текстом ВКР. Это фактические параметры, а не замечания или оценка приложения.");
+        lines.push("- Отдельный блок ДАННЫХ ОФОРМЛЕНИЯ содержит сведения об исходном DOCX. Используйте их для проверки по спецификации, но не считайте текстом работы. Это фактические параметры, а не замечания или оценка приложения.");
       }
       lines.push("- `[ТАБЛИЦА N]` и `[КОНЕЦ ТАБЛИЦЫ N]` ограничивают таблицу; `|` разделяет ячейки, `<br>` — блоки внутри ячейки. `N` — технический порядок основных таблиц, не номер подписи. Вложенные таблицы имеют адрес `N.K` и находятся внутри своих ячеек, с маркерами строк и ячеек. Объединение ячеек и оформление могут быть утрачены.");
       lines.push("- `[ИЗОБРАЖЕНИЕ N: присутствует; содержимое не включено]` отмечает наличие изображения в соответствующем абзаце. `N` — технический порядок, не номер рисунка. Содержание, качество и соответствие подписи непроверяемы; отсутствие содержимого в экспорте не означает отсутствие изображения в DOCX.");
@@ -6503,6 +6850,7 @@
       return {
         critical: issues.filter(i => i.severity === "critical").length,
         warning: issues.filter(i => i.severity === "warning").length,
+        manual: issues.filter(i => i.severity === "manual").length,
         info: issues.filter(i => i.severity === "info").length,
         ok: issues.filter(i => i.severity === "ok").length
       };
@@ -6787,7 +7135,8 @@
       return {
         critical: "Критично",
         warning: "Исправить",
-        info: "Инфо",
+        manual: "Проверить вручную",
+        info: "Рекомендация",
         ok: "OK"
       }[severity] || severity;
     }
