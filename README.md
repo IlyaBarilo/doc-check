@@ -88,10 +88,10 @@ npm test
 
 ## Выпуск версии
 
-1. В [Releases → Draft a new release](https://github.com/IlyaBarilo/doc-check/releases/new) выберите тег или создайте новый, например `v0.31`, с целевой веткой `main`.
+1. В [Releases → Draft a new release](https://github.com/IlyaBarilo/doc-check/releases/new) выберите тег или создайте новый с нужной версией и целевой веткой `main`.
 2. Заполните название и описание. Для основной версии выберите **Set as latest release**, для предварительной — **This is a pre-release**. Нажмите **Publish release**.
 3. Дождитесь [сборки релиза](https://github.com/IlyaBarilo/doc-check/actions/workflows/release.yml). После тестов в **Assets** появятся полный ZIP, ZIP обновления и их контрольные суммы SHA-256. У каждого ZIP есть имя с тегом и копия с постоянным именем для ссылок выше. В шапке HTML указаны версия из тега и дата сборки по Москве.
 
-GitHub Pages публикует ту же проверенную программу для стабильного релиза с пометкой **Latest**. Для этого в **Settings → Pages → Source** выберите **GitHub Actions**, а в **Settings → Environments → github-pages** разрешите релизные теги (тип **Tag**, шаблон `v*` для тегов вида `v0.31`).
+GitHub Pages публикует ту же проверенную программу для стабильного релиза с пометкой **Latest**. Для этого в **Settings → Pages → Source** выберите **GitHub Actions**, а в **Settings → Environments → github-pages** разрешите релизные теги (тип **Tag**, шаблон `v*` для тегов с префиксом `v`).
 
-Отправка коммита в `main` запускает тесты. Для пробной сборки выберите **Actions → Build doc-check release → Run workflow**, укажите версию и скачайте `release-files` из раздела **Artifacts** этого запуска.
+Отправка коммита в `main` запускает тесты. Для пробной сборки выберите **Actions → Build doc-check release → Run workflow**, укажите метку для имени ZIP и скачайте `release-files` из раздела **Artifacts** этого запуска. Версия и дата в шапке появляются только при сборке опубликованного релиза.

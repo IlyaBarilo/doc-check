@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Версия для пробной сборки ZIP
+        description: Метка для имени пробного ZIP
         required: true
         default: test-build
         type: string
@@ -19,8 +19,6 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
-    env:
-      BUILD_TAG: ${{ github.event.release.tag_name || inputs.tag }}
     outputs:
       pages_artifact: ${{ format('github-pages-{0}', github.run_attempt) }}
     steps:
@@ -33,11 +31,13 @@ jobs:
           cache: npm
 
       - name: Prepare HTML
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
         run: |
           mkdir -p _site
           cp -R doc-check.html README.md CHANGELOG.md LICENSE .nojekyll docs specs _site/
-          if [[ -n "$BUILD_TAG" ]]; then
-            node scripts/stamp-html.mjs _site/doc-check.html "$BUILD_TAG"
+          if [[ -n "$RELEASE_TAG" ]]; then
+            node scripts/stamp-html.mjs _site/doc-check.html "$RELEASE_TAG"
           fi
           cp _site/doc-check.html _site/index.html
 
@@ -50,7 +50,9 @@ jobs:
 
       - name: Package offline downloads
         if: github.event_name != 'push'
-        run: python3 scripts/package-release.py _site dist "$BUILD_TAG"
+        env:
+          PACKAGE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
+        run: python3 scripts/package-release.py _site dist "$PACKAGE_TAG"
 
       - name: Save verified downloads
         if: github.event_name != 'push'
