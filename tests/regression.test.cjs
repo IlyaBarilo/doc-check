@@ -581,6 +581,184 @@ test('decompression stops at actual output limit even if ZIP lies about size', a
   await assert.rejects(c.inflateRaw(packed, 1000), /размер/);
 });
 
+const picture = '<w:p><w:r><w:drawing/></w:r></w:p>';
+const oneCell = text => '<w:tbl><w:tr><w:tc>' + p(text) + '</w:tc></w:tr></w:tbl>';
+
+test('direct and inherited hidden runs are absent from checks, quotes and Markdown', async () => {
+  const c = runtime();
+  const styles = defaultStyles + '<w:style w:type="character" w:styleId="Secret"><w:rPr><w:vanish/></w:rPr></w:style>';
+  const hidden = '<w:r><w:rPr><w:rStyle w:val="Secret"/></w:rPr><w:t>Черновик [1]</w:t></w:r>';
+  const parsed = await parse(c, p('Секрет [2]', '', '<w:vanish/>') +
+    '<w:p><w:r><w:t>Начало</w:t></w:r>' + hidden + '<w:r><w:t> текста</w:t></w:r></w:p>' +
+    p('Открыто', '', '<w:rStyle w:val="Secret"/><w:vanish w:val="0"/>') + sources(2), {styles});
+  assert.equal(parsed.paragraphs[1].text, 'Начало текста');
+  assert.equal(parsed.paragraphs[1].runs.length, 2);
+  assert.equal(parsed.paragraphs[2].text, 'Открыто');
+  const report = c.analyzeDocument(parsed,testFile,'course');
+  assert.equal(byRule(report,'CITATIONS_MISSING').severity,'critical');
+  for (const includeFormattingData of [true,false]) {
+    assert.doesNotMatch(c.buildAiMarkdown(parsed,report,{includeFormattingData}), /Секрет|Черновик/);
+  }
+  assert.doesNotMatch(JSON.stringify(c.stripLargeFields(report)), /Секрет|Черновик/);
+});
+
+test('manual contents without page numbers cannot stand in for missing chapters', async () => {
+  const c = runtime();
+  const parsed = await parse(c, heading('Содержание') + p('Введение') + p('1 Анализ') + p('2 Разработка') +
+    p('Заключение') + p('Список источников') + heading('Введение') + p('В работе рассмотрено.'));
+  const report = c.analyzeDocument(parsed,testFile,'vkr');
+  assert.equal(byRule(report,'REQUIRED_SECTIONS').severity, 'critical');
+  assert.equal(byRule(report,'SOURCES_SECTION_MISSING').severity, 'critical');
+  assert.ok(parsed.paragraphs.slice(1,6).every(q=>q.isToc));
+});
+
+test('no text is not proof of correct formatting; short first person and right alignment are checked', async () => {
+  const c = runtime();
+  const report = c.analyzeDocument(await parse(c, heading('Введение')),testFile);
+  for (const rule of ['FONT_FAMILY','LINE_SPACING','FIRST_LINE_INDENT','TEXT_ALIGNMENT','FIRST_PERSON'])
+    assert.equal(byRule(report,rule).severity,'insufficient');
+  assert.ok(report.counts.insufficient >= 5);
+  const short = c.analyzeDocument(await parse(c,p('Я разработал сайт.','<w:jc w:val="right"/>')),testFile);
+  for (const rule of ['FIRST_PERSON','TEXT_ALIGNMENT']) assert.equal(byRule(short,rule).severity,'warning');
+});
+
+test('missing figure captions are anchored individually and ranges include interior numbers', async () => {
+  const c = runtime();
+  const body = p('Иллюстрации на рисунках 1–3 и 4.1–4.3') +
+    ['1','2','3','4.1','4.2','4.3'].map(n=>picture+p('Рис. '+n+'. Тест')).join('') + picture;
+  const report = c.analyzeDocument(await parse(c,body),testFile);
+  assert.equal(byRule(report,'FIGURE_REFERENCE_BEFORE').severity,'ok');
+  assert.deepEqual(json(byRule(report,'FIGURE_CAPTIONS').examples.map(e=>e.paragraphIndex)),[14]);
+  assert.equal(c.coversNumber({start:'1.1', end:'2.3'},'1.2'),false);
+});
+
+test('even footer is checked only when enabled and inherited independently', async () => {
+  const c = runtime();
+  const section = '<w:sectPr><w:footerReference w:type="default" r:id="rF"/><w:footerReference w:type="even" r:id="rE"/></w:sectPr>';
+  for (const enabled of [0,1]) {
+    const parts = [
+      ['word/settings.xml','<w:settings xmlns:w="'+W+'"><w:evenAndOddHeaders w:val="'+enabled+'"/></w:settings>'],
+      ['word/_rels/document.xml.rels',packageRelationships([['rF','footer','footer1.xml'],['rE','footer','footer2.xml']])],
+      ['word/footer1.xml','<w:ftr xmlns:w="'+W+'"><w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:fldSimple w:instr=" PAGE "/></w:p></w:ftr>'],
+      ['word/footer2.xml','<w:ftr xmlns:w="'+W+'"><w:p/></w:ftr>']
+    ];
+    const report=c.analyzeDocument(await parse(c,p('Текст',section)+p('Ещё'),{parts}),testFile);
+    const missing = report.issues.filter(i=>i.rule==='PAGE_NUMBERING_MISSING');
+    assert.equal(missing.length,enabled*2);
+    assert.ok(missing.every(i=>i.message.includes('чётных страниц')));
+  }
+});
+
+test('gaps use independent prefixes, anchors and bounded intervals, ignoring TOC and cells', async () => {
+  const c = runtime();
+  const body = heading('Содержание')+p('1.2 Пропуск')+p('Рис. 2. Чужой')+heading('Введение')+
+    heading('1.1 Старт')+heading('1.3 Конец')+heading('2.1 Анализ')+
+    p('Рис. 1. Первый')+p('Рис. 3. Третий')+p('Таблица 1.1')+oneCell('Таблица 1.2')+p('Таблица 1.4')+
+    oneCell('Строка')+p('Таблица 2.1')+oneCell('Пример');
+  const report = c.analyzeDocument(await parse(c,body),testFile,'mdp');
+  for (const [rule, gap, index] of [['SUBSECTION_NUMBERING_SKIP','1.2',6],['FIGURE_NUMBERING_SKIP','2',9],['TABLE_NUMBERING_SKIP','1.2–1.3',12]]) {
+    const issue=byRule(report,rule);
+    assert.equal(issue.message,'Не найдены номера: '+gap+'.');
+    assert.equal(issue.examples[0].paragraphIndex,index);
+  }
+  const huge=await parse(c,p('Рис. 10000000. Огромный номер'));
+  assert.ok(byRule(c.analyzeDocument(huge,testFile),'FIGURE_NUMBERING_SKIP').message.includes('1–9999999'));
+});
+
+test('references must precede the table, do not match substrings, captions or other cells', async () => {
+  const c = runtime();
+  const body=p('Данные в табл. 1.1–1.3 и 11.')+p('Таблица 1.2')+p('Данные')+oneCell('В таблице 1')+
+    p('Таблица 1')+oneCell('В таблице 1')+p('См. таблицу 1.');
+  const report=c.analyzeDocument(await parse(c,body),testFile);
+  assert.deepEqual(json(byRule(report,'TABLE_REFERENCE_BEFORE').examples.map(e=>e.paragraphIndex)),[5]);
+  assert.equal(byRule(report,'TABLE_REFERENCE_UNDETERMINED'),undefined);
+  const missing=c.analyzeDocument(await parse(c,oneCell('Тест')),testFile);
+  assert.equal(byRule(missing,'TABLE_REFERENCE_UNDETERMINED').severity,'manual');
+  assert.equal(byRule(missing,'TABLE_REFERENCE_BEFORE'),undefined);
+});
+
+test('automatic and typed TOCs compare titles in both directions and ignore page numbers', async () => {
+  const c = runtime();
+  const toc = heading('Оглавление')+'<w:p><w:r><w:fldChar w:fldCharType="begin"/><w:instrText> TOC </w:instrText><w:fldChar w:fldCharType="separate"/><w:t>Введение</w:t><w:tab/><w:t>2</w:t></w:r></w:p>'+
+    p('1. Анализ ........ 3') + p('1.1 Обзор 6') + p('2 Проект 9')+
+    '<w:p><w:r><w:t>Заключение</w:t><w:tab/><w:t>14</w:t><w:fldChar w:fldCharType="end"/></w:r></w:p>';
+  const good = toc+heading('ВВЕДЕНИЕ')+heading('1 Анализ')+heading('1.1 Обзор')+heading('2 Проект')+heading('Заключение');
+  const result = async body=>byRule(c.analyzeDocument(await parse(c,body),testFile),'TOC_HEADINGS');
+  assert.equal((await result(good)).severity,'ok');
+  const bad=await result(good.replace('2 Проект 9','2 Старое название 9'));
+  assert.equal(bad.severity,'manual');
+  assert.deepEqual(json(bad.examples.map(e=>e.paragraphIndex)),[5,10]);
+  assert.match(bad.message,/Только в тексте/);
+  const wrongOrder=await result(heading('Содержание')+p('Введение 3')+p('2 Проект 4')+p('1 Анализ 5')+
+    heading('Введение')+heading('1 Анализ')+heading('2 Проект'));
+  assert.match(wrongOrder.message,/Нарушен порядок/);
+});
+
+test('Markdown masks data across run boundaries, titles, tables, formatting quotes and names', async () => {
+  const c=runtime();
+  const body = '<w:p><w:r><w:t>Иванов </w:t></w:r><w:r><w:rPr><w:b/></w:rPr><w:t>Иван Петрович</w:t></w:r></w:p>' +
+    p('Проверил: Петров П. И.') + p('С. А. Колесников') + p('Выполнила: Анна Морозова') +
+    p('Сведения +7 (901) 123-45-67, 89111112233') + oneCell('Адрес first@example.ru') +
+    p('ТЕКСТ АБЗАЦА ИС-21 [ис.3]') + p('Кострома 2026');
+  const parsed = await parse(c,body);
+  const report = c.analyzeDocument(parsed,{name:'ВКР_Иванов_2026.docx',size:1});
+  const mask = c.createPersonalMask(parsed,'ИС-21\n[ис.3]');
+  for (const includeFormattingData of [true,false]) {
+    const md = c.buildAiMarkdown(parsed,report,{includeFormattingData,mask});
+    assert.doesNotMatch(md,/Иванов|Петрович|Петров|Морозова|Колесников|901|891111|example|ИС-21|ис\.3/);
+    assert.match(md,/Кострома 2026/);
+    assert.match(md,/ТЕКСТ АБЗАЦА/);
+    assert.match(md,/document\.docx/);
+    assert.match(md,/█/);
+    assert.match(c.buildAiMarkdown(parsed,report,{includeFormattingData}),/Иванов Иван Петрович/);
+  }
+  assert.equal(mask.file('Курсовая_2026.docx'),'Курсовая_2026.docx');
+  assert.match(parsed.bodyText,/first@example/);
+});
+
+test('report source and manual review survive JSON, examples are shared during navigation', async () => {
+  const c=runtime();
+  const parsed = await parse(c,heading('Введение') + p('Я сделал сайт.') + p('Выводы в табл. 1.') + p('Таблица 1') + oneCell('Данные'));
+  const report = c.analyzeDocument(parsed,testFile,'vkr');
+  const issue=byRule(report,'FIRST_PERSON');
+  assert.equal(issue.source,'Спецификация · п. 12');
+  assert.equal(byRule(report,'TABLE_REFERENCE_BEFORE').source,'КГУ · п. 5.5');
+  assert.equal(issue.category,'Язык и типографика');
+  assert.equal(c.getIssueExamples(issue),issue.examples);
+  issue.review='checked';
+  assert.equal(byRule(json(c.stripLargeFields(report)),'FIRST_PERSON').review,'checked');
+});
+
+test('caption subtitles and front matter do not mask real alignment or reference errors', async () => {
+  const c=runtime();
+  const body = p('Введение') + p('Таблица 1 показывает результаты анализа.') + p('Таблица 1') +
+    p('Результаты анализа','<w:jc w:val="center"/>') + oneCell('Проверка') +
+    p('Абзац справа','<w:jc w:val="right"/>') + p('Рис. 2.0.20. Ошибочная подпись');
+  const report = c.analyzeDocument(await parse(c,body),testFile);
+  assert.equal(byRule(report,'TABLE_REFERENCE_BEFORE').severity,'ok');
+  assert.deepEqual(json(byRule(report,'TEXT_ALIGNMENT').examples.map(e=>e.paragraphIndex)),[6]);
+  assert.equal(byRule(report,'FIGURE_NUMBERING_SKIP'),undefined);
+});
+
+test('missing introduction, missing subheading in contents and true heading are distinct', async () => {
+  const c=runtime();
+  const parsed=await parse(c,p('Содержание')+p('Введение')+p('1 Обзор')+p('Заключение')+heading('1 Обзор')+heading('1.1 Цель'));
+  const report=c.analyzeDocument(parsed,testFile,'vkr');
+  assert.match(byRule(report,'REQUIRED_SECTIONS').message,/Введение/);
+  assert.match(byRule(report,'TOC_HEADINGS').message,/1.1 Цель/);
+  assert.equal(parsed.paragraphs[1].isToc,true);
+  assert.equal(c.isStructuralHeading(parsed.paragraphs[4]),true);
+});
+
+test('privacy masks overlapping manual values, repeated surnames and names on a separate line', async () => {
+  const c=runtime();
+  const parsed=await parse(c,p('Выполнила:')+p('Соколова Анна')+p('Кострома 2026')+heading('Введение')+
+    p('Соколова представила работу.')+p('Код mail@example.org'));
+  const mask=c.createPersonalMask(parsed,'Код mail@example.org');
+  assert.doesNotMatch(mask.text(parsed.bodyText), /Соколова|Анна|Код|example/);
+  assert.equal(mask.text('Соколова-Павлова').includes('Соколова'),false);
+});
+
 if (process.env.DOC_CHECK_FIXTURES) {
   const folder = process.env.DOC_CHECK_FIXTURES;
   for (const name of fs.readdirSync(folder).filter(name => /\.docx$/i.test(name))) {

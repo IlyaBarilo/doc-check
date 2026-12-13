@@ -47,6 +47,7 @@ jobs:
         run: |
           npm ci
           npm test
+          npm run test:browser
 
       - name: Package offline downloads
         if: github.event_name != 'push'
