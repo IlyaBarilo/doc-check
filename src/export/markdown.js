@@ -2,12 +2,6 @@ function buildAiMarkdown(parsed, report, { includeFormattingData = false, mask =
   const lines = [];
   const documentType = report.documentType ? report.documentType.label : "Не определён";
   const paragraphNodes = Array.from(parsed.xml.document.getElementsByTagNameNS(W_NS, "p"));
-  const paragraphByNode = new Map(paragraphNodes.map((node, index) => [node, parsed.paragraphs[index]]));
-  const context = {
-    imageIndex: 0,
-    tableIndex: 0,
-    mask, includeParagraphAddresses: includeFormattingData
-  };
 
   lines.push("[DOC-CHECK: НАЧАЛО СЛУЖЕБНОГО БЛОКА]");
   lines.push("");
@@ -46,6 +40,17 @@ function buildAiMarkdown(parsed, report, { includeFormattingData = false, mask =
   }
   lines.push("[DOCX: НАЧАЛО ИСХОДНОГО СОДЕРЖИМОГО]");
   lines.push("");
+  const content = buildMarkdownBody(parsed, paragraphNodes, { mask, includeParagraphAddresses: includeFormattingData });
+  if (content) lines.push(content);
+  lines.push("[DOCX: КОНЕЦ ИСХОДНОГО СОДЕРЖИМОГО]");
+
+  return lines.join("\n").replace(/\n{4,}/g, "\n\n\n").trim() + "\n";
+}
+
+function buildMarkdownBody(parsed, paragraphNodes, options) {
+  const paragraphByNode = new Map(paragraphNodes.map((node, index) => [node, parsed.paragraphs[index]]));
+  const context = { imageIndex: 0, tableIndex: 0, ...options };
+  const lines = [];
   const body = firstDesc(parsed.xml.document, "body");
   const blocks = collectMarkdownBlocks(body);
   blocks.forEach(block => {
@@ -60,12 +65,10 @@ function buildAiMarkdown(parsed, report, { includeFormattingData = false, mask =
     lines.push(rendered);
     lines.push("");
   });
-  lines.push("[DOCX: КОНЕЦ ИСХОДНОГО СОДЕРЖИМОГО]");
-
-  return lines.join("\n").replace(/\n{4,}/g, "\n\n\n").trim() + "\n";
+  return lines.join("\n");
 }
 
-function buildMarkdownFormattingData(parsed, paragraphNodes, mask) {
+function buildMarkdownFormattingData(parsed, paragraphNodes, mask, { range, encodeText = value => value } = {}) {
   const lines = [
     "[DOCX: НАЧАЛО ДАННЫХ ОФОРМЛЕНИЯ]", "",
     "# Данные оформления исходного DOCX", "",
@@ -82,6 +85,10 @@ function buildMarkdownFormattingData(parsed, paragraphNodes, mask) {
   sectionNodes.forEach((node, index) => {
     const lastParagraph = nearestAncestor(node, "p");
     const sectionEnd = lastParagraph ? paragraphIndexes.get(lastParagraph) : paragraphNodes.length;
+    if (range && (sectionEnd < range.start || sectionStart > range.end)) {
+      sectionStart = sectionEnd + 1;
+      return;
+    }
     const size = firstChild(node, "pgSz");
     const margins = firstChild(node, "pgMar");
     const measure = (element, name) => markdownFormatNumber(markdownNumericAttribute(element, name), 1440 / 25.4);
@@ -95,12 +102,19 @@ function buildMarkdownFormattingData(parsed, paragraphNodes, mask) {
   const reader = parsed.formattingReader || createFormattingReader(parsed);
   const paragraphGroups = new Map();
   const textGroups = new Map();
+  const selectedTables = new Set();
   const exceptions = [];
   const group = (groups, key, index) => {
     if (!groups.has(key)) groups.set(key, []);
     groups.get(key).push(index);
   };
   paragraphNodes.forEach((node, index) => {
+    if (range) {
+      if (index + 1 < range.start || index + 1 > range.end) return;
+      for (let table = nearestAncestor(node, "tbl"); table; table = nearestAncestor(table, "tbl")) {
+        selectedTables.add(table);
+      }
+    }
     const record = reader.read(node);
     const masked = mask ? Array.from(mask.text(parsed.paragraphs[index].text)) : null;
     group(paragraphGroups, markdownDescribeParagraphFormat(record.paragraph), index + 1);
@@ -115,14 +129,15 @@ function buildMarkdownFormattingData(parsed, paragraphNodes, mask) {
     record.segments.forEach(segment => {
       const different = Object.fromEntries(Object.entries(segment.format).filter(([key, value]) => value !== mainFormat[key]));
       if (!Object.keys(different).length) return;
-      exceptions.push(`- Абзац ${index + 1}, символы ${segment.start}–${segment.end} ${JSON.stringify(shorten(masked ? masked.slice(segment.start - 1, segment.end).join("") : segment.text, 70))}: ${markdownDescribeFormat(different)}.`);
+      const sample = masked ? masked.slice(segment.start - 1, segment.end).join("") : segment.text;
+      exceptions.push(`- Абзац ${index + 1}, символы ${segment.start}–${segment.end} ${encodeText(JSON.stringify(shorten(sample, 70)))}: ${encodeText(markdownDescribeFormat(different))}.`);
     });
   });
   lines.push("", "## Оформление абзацев", "");
-  paragraphGroups.forEach((indexes, format) => lines.push(`- Абзацы ${markdownIndexRanges(indexes)}: ${format}.`));
+  paragraphGroups.forEach((indexes, format) => lines.push(`- Абзацы ${markdownIndexRanges(indexes)}: ${encodeText(format)}.`));
   lines.push("", "## Основное оформление текста в абзацах", "",
     "Для каждого абзаца указано наиболее частое оформление по числу символов; перечисленные ниже исключения заменяют только названные свойства. Для пустых абзацев указаны свойства знака абзаца. Это группировка фактов, а не определение роли «основной текст».", "");
-  textGroups.forEach((indexes, format) => lines.push(`- Абзацы ${markdownIndexRanges(indexes)}: ${format}.`));
+  textGroups.forEach((indexes, format) => lines.push(`- Абзацы ${markdownIndexRanges(indexes)}: ${encodeText(format)}.`));
   lines.push("", "## Отличающиеся фрагменты", "",
     "Позиции считаются с 1 по символам Unicode в тексте абзаца после свёртки пробелов, до добавления автоматического номера Word и технических маркеров. Короткая цитата помогает найти фрагмент; точные границы задают позиции.", "");
   lines.push(...(exceptions.length ? exceptions : ["В пределах перечисленных свойств отличающихся фрагментов не обнаружено."]));
@@ -137,6 +152,7 @@ function buildMarkdownFormattingData(parsed, paragraphNodes, mask) {
     childCounts.set(parent, childIndex);
     const address = parent ? `${tableAddresses.get(parent)}.${childIndex}` : String(++topLevel);
     tableAddresses.set(table, address);
+    if (range && !selectedTables.has(table)) return;
     const width = readTableWidthInfo(table);
     const describe = value => {
       if (!value) return "?";
@@ -145,10 +161,10 @@ function buildMarkdownFormattingData(parsed, paragraphNodes, mask) {
       if (value.type === "pct") return `${markdownFormatNumber(value.value, 50)}%`;
       return value.type === "dxa" ? `${markdownFormatNumber(value.value, 1440 / 25.4)} мм` : "?";
     };
-    lines.push(`- ТАБЛИЦА ${address}: заданная предпочтительная ширина ${describe(width.preferred)}; отступ ${describe(width.indent)}; ширина сетки ${markdownFormatNumber(width.gridWidthMm)} мм; заданное выравнивание ${width.alignment || "?"}. Это настройки таблицы, не измеренная ширина после автоподбора Word.`);
+    lines.push(`- ТАБЛИЦА ${address}: заданная предпочтительная ширина ${describe(width.preferred)}; отступ ${describe(width.indent)}; ширина сетки ${markdownFormatNumber(width.gridWidthMm)} мм; заданное выравнивание ${encodeText(width.alignment || "?")}. Это настройки таблицы, не измеренная ширина после автоподбора Word.`);
   });
-  if (!tableAddresses.size) lines.push("Таблиц нет.");
-  if (reader.notes.size) lines.push("", "## Ограничения извлечения", "", ...Array.from(reader.notes, note => `- ${mask ? mask.text(note) : note}`));
+  if (!(range ? selectedTables : tableAddresses).size) lines.push("Таблиц нет.");
+  if (reader.notes.size) lines.push("", "## Ограничения извлечения", "", ...Array.from(reader.notes, note => `- ${encodeText(mask ? mask.text(note) : note)}`));
   lines.push("", "[DOCX: КОНЕЦ ДАННЫХ ОФОРМЛЕНИЯ]");
   return lines.join("\n");
 }
@@ -171,9 +187,15 @@ function collectMarkdownBlocks(container) {
 }
 
 function renderMarkdownParagraph(node, paragraph, context, inline = false) {
+  // Count skipped objects too, so a fragment retains the full document's addresses.
+  if (context.range && (paragraph.index < context.range.start || paragraph.index > context.range.end)) {
+    context.imageIndex += paragraph.images;
+    return "";
+  }
   const parts = [];
   const text = context.mask ? context.mask.text(paragraph.text) : paragraph.text;
-  const displayText = addVisibleListLabel(text, paragraph);
+  const labelled = addVisibleListLabel(text, paragraph);
+  const displayText = context.encodeText ? context.encodeText(labelled) : labelled;
   if (context.includeParagraphAddresses) {
     parts.push(`[АБЗАЦ ${paragraph.index}]`);
   }
@@ -220,6 +242,7 @@ function renderMarkdownTable(tableNode, paragraphByNode, context, nestedAddress 
         }).filter(Boolean);
         return blocks.join(" <br> ") || " ";
       });
+    if (context.range && !cells.some(value => value.trim())) return;
     if (inline) {
       lines.push(`[СТРОКА ${rowIndex + 1}] ${cells.map((value, index) => `[ЯЧЕЙКА ${index + 1}] ${value}`).join(" ")}`);
     } else {
@@ -227,6 +250,7 @@ function renderMarkdownTable(tableNode, paragraphByNode, context, nestedAddress 
       lines.push(`| ${cells.map(value => value.replace(/\|/g, "\\|")).join(" | ")} |`);
     }
   });
+  if (context.range && lines.length === 1) return "";
   lines.push(`[КОНЕЦ ТАБЛИЦЫ ${tableNumber}]`);
   return lines.join(inline ? " <br> " : "\n");
 }

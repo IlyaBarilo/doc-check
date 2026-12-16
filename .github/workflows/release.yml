@@ -71,9 +71,24 @@ jobs:
           name: github-pages-${{ github.run_attempt }}
           path: _site
 
+  verify-portable:
+    if: github.event_name != 'push'
+    needs: build
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-files
+          path: dist
+      - name: Test the packaged Windows x64 CLI
+        run: python tests/portable.py dist
+
   attach:
     if: github.event_name == 'release'
-    needs: build
+    needs: verify-portable
     runs-on: ubuntu-latest
     permissions:
       contents: write

@@ -7,8 +7,11 @@
     "test": "node scripts/build.mjs --check && node --test tests/*.test.cjs",
     "test:browser": "node tests/browser.mjs"
   },
+  "dependencies": {
+    "@xmldom/xmldom": "0.9.12"
+  },
   "devDependencies": {
-    "@xmldom/xmldom": "0.9.12",
+    "esbuild-wasm": "0.28.2",
     "playwright-core": "1.66.0"
   }
 }

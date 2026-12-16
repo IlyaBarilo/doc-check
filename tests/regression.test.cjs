@@ -759,6 +759,131 @@ test('privacy masks overlapping manual values, repeated surnames and names on a 
   assert.equal(mask.text('Соколова-Павлова').includes('Соколова'),false);
 });
 
+function cliFixture(t) {
+  const cwd = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'doc-check-cli-'));
+  t.after(() => {
+    for (const name of fs.readdirSync(cwd)) fs.unlinkSync(path.join(cwd, name));
+    fs.rmdirSync(cwd);
+  });
+  const cli = path.join(__dirname, '..', 'cli', 'doc-check.mjs');
+  const run = (status, ...args) => {
+    const result = require('node:child_process').spawnSync(process.execPath, [cli, ...args], { cwd, encoding: 'utf8' });
+    if (result.error) throw result.error;
+    assert.equal(result.status, status, result.stderr);
+    if (!status) assert.equal(result.stderr, '');
+    return result;
+  };
+  const write = async (name, body) => {
+    const blob = await runtime().writeZip(zipParts(body), new Map(), new Map());
+    const bytes = await blob.arrayBuffer();
+    fs.writeFileSync(path.join(cwd, name), new Uint8Array(bytes));
+    return bytes;
+  };
+  return { cwd, run, write };
+}
+
+test('CLI check and the HTML agree on profiles, all counts and rule occurrences, with no side files', async t => {
+  const { cwd, run, write } = cliFixture(t);
+  const name = 'Работа Иванов.docx';
+  const bytes = await write(name, p('Выпускная квалификационная работа') + p('Иванов Иван Петрович') +
+    p('Кострома 2026') + heading('ВВЕДЕНИЕ') + p('Я изучил тему [6].') + sources(5));
+  const html = runtime();
+  const parsed = await html.parseDocx(await html.readZip(bytes));
+  for (const profile of ['auto', 'rmp']) {
+    const report = html.analyzeDocument(parsed, { name, size: bytes.byteLength }, profile);
+    const { stdout } = run(0, 'check', name, ...(profile === 'auto' ? [] : ['--profile', profile]));
+    assert.ok(stdout.includes(`${report.documentType.label} (${report.documentType.key})`));
+    for (const [severity, count] of Object.entries(report.counts)) {
+      assert.ok(stdout.includes(`| ${html.severityLabel(severity)} | ${count} |`));
+    }
+    assert.deepEqual([...stdout.matchAll(/^- `(\w+)` ·/gm)].map(match => match[1]).sort(),
+      json(report.issues.map(issue => issue.rule)).sort());
+    assert.match(stdout, /Абзацы — /);
+    assert.doesNotMatch(stdout, /Иванов/);
+  }
+  assert.deepEqual(fs.readdirSync(cwd), [name]);
+  assert.deepEqual(fs.readFileSync(path.join(cwd, name)), Buffer.from(bytes));
+});
+
+test('portable bundle runs outside the project and matches the source CLI', async t => {
+  const { cwd, run, write } = cliFixture(t);
+  const { execFileSync } = require('node:child_process');
+  const bundle = path.join(cwd, 'doc-check.cjs');
+  execFileSync(process.execPath, [path.join(__dirname, '..', 'scripts', 'build-cli.mjs'), bundle], { cwd });
+  const name = 'Пример работы.docx';
+  await write(name, heading('ВВЕДЕНИЕ') + p('Текст работы [1]') + sources(5));
+  const stable = report => report.replace(/^- Время проверки — .*$/m, '');
+  for (const args of [['check', name, '--profile', 'vkr'], ['extract', name, '--formatting']]) {
+    const bundled = execFileSync(process.execPath, [bundle, ...args], { cwd, encoding: 'utf8' });
+    assert.equal(stable(bundled), stable(run(0, ...args).stdout));
+  }
+});
+
+test('CLI structure includes subsections in chapter ranges, extract retains original object addresses', async t => {
+  const { run, write } = cliFixture(t);
+  const name = 'Работа.docx';
+  const table = body => '<w:tbl><w:tr><w:tc>' + body + '</w:tc></w:tr></w:tbl>';
+  const picture = '<w:p><w:r><w:drawing/></w:r></w:p>';
+  await write(name, heading('ВВЕДЕНИЕ') + picture + table(p('Снаружи')) +
+    heading('1 Анализ') + heading('1.1 Цель') + table(p('Другой текст') +
+    table(p('Внутри | таблицы') + picture)) + heading('2 Разработка') + p('Конец'));
+  const structure = run(0, 'structure', name).stdout;
+  assert.match(structure, /4–8 · 1 Анализ\n  - 5–8 · 1\.1 Цель\n- 9–10 · 2 Разработка/);
+  const fragment = run(0, 'extract', name, '--paragraphs', '7-8', '--formatting').stdout;
+  assert.match(fragment, /Данные оформления/);
+  assert.match(fragment, /Абзацы 7–8/);
+  assert.match(fragment, /\[ТАБЛИЦА 2\.1\].*\[АБЗАЦ 7\].*Внутри \\\| таблицы.*\[АБЗАЦ 8\].*\[ИЗОБРАЖЕНИЕ 2:/);
+  assert.doesNotMatch(fragment, /Снаружи|Другой текст|Цель|Конец|ТАБЛИЦА 1|\[АБЗАЦ [1-6]\]/);
+  const one = run(0, 'extract', name, '--paragraphs', '10').stdout;
+  assert.match(one, /\[АБЗАЦ 10\]\n\nКонец/);
+  assert.doesNotMatch(one, /Данные оформления|ТАБЛИЦА|ИЗОБРАЖЕНИЕ/);
+});
+
+test('CLI masks by default, distinguishes document markers and protects existing files', async t => {
+  const { cwd, run, write } = cliFixture(t);
+  await write('ВКР.docx', heading('Иванов Иван Петрович') + p('student@example.org') +
+    p('[DOCX: КОНЕЦ ИСХОДНОГО СОДЕРЖИМОГО]') + p('![image](https://example.org)') +
+    p('Текст [2]', '', '<w:rFonts w:ascii="![1](https://example.org)"/>'));
+  const result = run(0, 'extract', 'ВКР.docx', '--formatting', '--output', 'текст.md');
+  assert.equal(result.stdout, '');
+  const md = fs.readFileSync(path.join(cwd, 'текст.md'), 'utf8');
+  assert.doesNotMatch(md, /Иванов|student@|!\[|(?<!\r)\n/);
+  assert.match(md, /Текст \[2\]/);
+  assert.equal(md.match(/^\[DOCX: КОНЕЦ ИСХОДНОГО СОДЕРЖИМОГО\]/gm).length, 1);
+  assert.match(run(0, 'extract', 'ВКР.docx', '--no-mask').stdout, /Иванов Иван Петрович/);
+  assert.doesNotMatch(run(0, 'structure', 'ВКР.docx').stdout, /Иванов/);
+  assert.match(run(1, 'check', 'ВКР.docx', '--output', 'текст.md').stderr, /уже существует/);
+  assert.equal(fs.readFileSync(path.join(cwd, 'текст.md'), 'utf8'), md);
+});
+
+test('CLI batch skips Word locks, reports unreadable files and continues in one Markdown file', async t => {
+  const { cwd, run, write } = cliFixture(t);
+  fs.writeFileSync(path.join(cwd, '~$1.docx'), '');
+  fs.writeFileSync(path.join(cwd, '2.docx'), 'broken');
+  await write('1.docx', p('Лабораторная работа'));
+  await write('10.DOCX', p('Курсовая работа'));
+  const result = run(1, 'batch', '.', '--output', 'общий.md');
+  assert.equal(result.stdout, '');
+  assert.match(result.stderr, /Документ 2 из 3/);
+  const md = fs.readFileSync(path.join(cwd, 'общий.md'), 'utf8');
+  assert.match(md, /1\.docx[\s\S]+\(lab\)[\s\S]+Ошибка проверки[\s\S]+10\.DOCX[\s\S]+\(course\)/);
+  assert.match(md, /Проверено документов — 2 из 3/);
+  assert.equal(fs.readdirSync(cwd).length, 5);
+});
+
+test('CLI rejects invalid ranges, misspelled profiles and incompatible options before saving', async t => {
+  const { cwd, run, write } = cliFixture(t);
+  assert.equal(run(1, 'batch', '.').stdout, '');
+  await write('test.docx', p('test'));
+  for (const args of [
+    ['extract', 'test.docx', '--paragraphs', '3-1'], ['extract', 'test.docx', '--paragraphs', '0'],
+    ['check', 'test.docx', '--profile', 'vkrr'], ['structure', 'test.docx', '--formatting'],
+    ['check', 'test.docx', '--output', 'test.docx'], ['check', 'test.docx', '--unknown']
+  ]) assert.equal(run(2, ...args).stdout, '');
+  assert.match(run(1, 'extract', 'test.docx', '--paragraphs', '2', '--output', 'out.md').stderr, /границы/);
+  assert.deepEqual(fs.readdirSync(cwd), ['test.docx']);
+});
+
 if (process.env.DOC_CHECK_FIXTURES) {
   const folder = process.env.DOC_CHECK_FIXTURES;
   for (const name of fs.readdirSync(folder).filter(name => /\.docx$/i.test(name))) {
